@@ -12,7 +12,10 @@ from forcingkit.dispatcher import _supported_kwargs
 from forcingkit.fetchers.necofs import (
     OBC_SCHEMA,
     necofs_archive_file_date,
+    normalize_z_bands,
     sigma_to_z,
+    z_bands_key,
+    z_levels_for_bands,
     z_levels_for_depth,
 )
 
@@ -40,6 +43,62 @@ def test_z_levels_cover_the_depth_bottom_to_top():
 def test_z_levels_reject_non_positive_spacing():
     with pytest.raises(ValueError):
         z_levels_for_depth(10.0, 0.0)
+
+
+def test_z_bands_set_finer_levels_near_the_surface():
+    centres, faces = z_levels_for_bands(32.0, [(1, 10), (2, 20)], 5.0)
+    expected = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16, 18, 20, 25, 30, 35]
+    np.testing.assert_allclose(faces, -np.array(expected[::-1], dtype=float))
+    assert np.all(np.diff(faces) > 0)  # ordered bottom to top
+    assert faces[-1] == 0.0
+    assert centres[-1] == pytest.approx(-0.5)
+    np.testing.assert_allclose(centres, 0.5 * (faces[:-1] + faces[1:]))
+
+
+def test_z_bands_below_the_sea_floor_add_no_levels():
+    _, faces = z_levels_for_bands(7.5, [(1, 10), (2, 60)], 25.0)
+    np.testing.assert_allclose(faces, -np.arange(8.0, -1.0, -1.0))
+
+
+def test_no_z_bands_gives_uniform_levels():
+    for bands in (None, []):
+        for got, want in zip(
+            z_levels_for_bands(29.4, bands, 2.0), z_levels_for_depth(29.4, 2.0)
+        ):
+            np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize(
+    "bands",
+    [
+        [(1, 10), (3, 20)],  # 10 m is not a whole number of 3 m levels
+        [(1, 10), (2, 10)],  # does not deepen
+        [(0, 10)],  # zero spacing
+        [(-1, 10)],
+        [(1, 10, 2)],  # not a pair
+    ],
+)
+def test_malformed_z_bands_are_refused(bands):
+    with pytest.raises(ValueError):
+        normalize_z_bands(bands)
+    with pytest.raises(ValueError):
+        z_levels_for_bands(100.0, bands, 10.0)
+
+
+def test_z_bands_key_is_empty_without_bands_and_canonical_with_them():
+    assert z_bands_key(None) == "" and z_bands_key([]) == ""
+    assert z_bands_key([(1, 10), (2.0, 60.0)]) == "_zb1x10_2x60"
+    assert z_bands_key([[1.0, 10], [2, 60]]) == z_bands_key(((1, 10), (2, 60)))
+
+
+def test_linear_profile_is_reproduced_on_banded_levels():
+    z_layers, z_bottom = _column(h=40.0, zeta=0.0, nsig=40)
+    values = 10.0 + 0.1 * z_layers
+    centres, _ = z_levels_for_bands(40.0, [(1, 4), (2, 10)], 5.0)
+    # Between the top and bottom layer centres (0.5 m from each end) the profile is exact.
+    inside = (centres < z_layers[0, 0, 0]) & (centres > z_layers[-1, 0, 0])
+    out = sigma_to_z(values, z_layers, z_bottom, centres[inside])
+    np.testing.assert_allclose(out[:, 0, 0], 10.0 + 0.1 * centres[inside], atol=1e-12)
 
 
 def test_linear_profile_is_reproduced_on_z():

@@ -1,6 +1,6 @@
 import os
 import logging
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Sequence
 import numpy as np
 from forcingkit import settings
 
@@ -206,6 +206,7 @@ def dispatch_obc_request(
     pad_cells: int = 3,
     vertical_spacing_m: float = 2.0,
     donor: Optional[str] = None,
+    z_bands: Optional[Sequence[Sequence[float]]] = None,
 ) -> str:
     """Build (or find cached) the parent-ocean store for the box and window; returns its path.
 
@@ -215,8 +216,10 @@ def dispatch_obc_request(
     raises ValueError at once, and its failure is an error, never a fallback. Its cache key
     includes the donor, so it never shares a store with the ranked request for the same box.
     """
-    from forcingkit.fetchers.necofs import OBC_SCHEMA
+    from forcingkit.fetchers.necofs import OBC_SCHEMA, normalize_z_bands, z_bands_key
 
+    # ValueError for malformed bands, before any work.
+    z_bands = normalize_z_bands(z_bands)
     named = resolve_obc_donor(donor, bbox) if donor else None
     os.makedirs(cache_dir, exist_ok=True)
     obc_cache_dir = os.path.join(cache_dir, "obc")
@@ -227,6 +230,8 @@ def dispatch_obc_request(
 
     if not zarr_path:
         key_str = f"obc_{start_date}_{duration_hours}_{bbox[0]}_{bbox[1]}_{bbox[2]}_{bbox[3]}_s{sponge_cells}_{include_tides}_{tidal_model}_{OBC_SCHEMA}_p{pad_cells}_dz{vertical_spacing_m}"
+        # Only bands change the key, so requests without them keep their cached stores.
+        key_str += z_bands_key(z_bands)
         if donor:
             # Only a named donor changes the key, so ranked requests keep their cached stores.
             key_str += f"_donor={donor}"
@@ -252,6 +257,7 @@ def dispatch_obc_request(
                             "schema": OBC_SCHEMA,
                             "pad_cells": pad_cells,
                             "vertical_spacing_m": vertical_spacing_m,
+                            "z_bands": [list(b) for b in z_bands] if z_bands else None,
                             "donor": donor,
                         },
                         f,
@@ -291,6 +297,7 @@ def dispatch_obc_request(
                     pad_cells=pad_cells,
                     vertical_spacing_m=vertical_spacing_m,
                     sponge_cells=sponge_cells,
+                    z_bands=z_bands,
                 )
             except Exception as e:
                 if not allow_donor_fallback:
@@ -308,6 +315,7 @@ def dispatch_obc_request(
                     candidate_fetch_func,
                     pad_cells=pad_cells,
                     vertical_spacing_m=vertical_spacing_m,
+                    **({"z_bands": z_bands} if z_bands else {}),
                 ),
             )
         except Exception as e:
@@ -798,14 +806,21 @@ def _stream_parent(
     pad_cells: int,
     vertical_spacing_m: float,
     sponge_cells: int,
+    z_bands=None,
 ) -> str:
     """Write a donor's `iter_parent` records to `zarr_path` one hour at a time."""
     from forcingkit.zarr_stream import StreamingZarrWriter
 
     writer = None
     try:
+        # Bands go by keyword and only when set, so a donor without them is called as before.
         for item in module.iter_parent(
-            start_date, duration_hours, bbox, pad_cells, vertical_spacing_m
+            start_date,
+            duration_hours,
+            bbox,
+            pad_cells,
+            vertical_spacing_m,
+            **({"z_bands": z_bands} if z_bands else {}),
         ):
             if item[0] == "static":
                 static = item[1]

@@ -278,6 +278,32 @@ def test_dispatch_delivers_the_named_donor(roms_file, monkeypatch, tmp_path):
     np.testing.assert_allclose(ds["u"].values, U, rtol=1e-6)
 
 
+def test_z_bands_reach_the_store_and_change_only_their_own_key(
+    roms_file, monkeypatch, tmp_path
+):
+    _, reader, _ = roms_file
+    monkeypatch.setattr(doppio, "read_volume", reader)
+    args = (str(START), 3, BOX)
+    opts = dict(
+        cache_dir=str(tmp_path), pad_cells=1, vertical_spacing_m=25.0, donor="doppio"
+    )
+    uniform = dispatcher.dispatch_obc_request(*args, **opts)
+    banded = dispatcher.dispatch_obc_request(*args, **opts, z_bands=[(1, 10), (5, 50)])
+    assert banded != uniform
+    # The same request without bands is the same store as before bands existed.
+    assert dispatcher.dispatch_obc_request(*args, **opts) == uniform
+    ds = xr.open_zarr(banded, consolidated=True, zarr_format=2)
+    assert ds.attrs["z_bands"] == "[[1.0, 10.0], [5.0, 50.0]]"
+    plain = xr.open_zarr(uniform, consolidated=True, zarr_format=2)
+    assert "z_bands" not in plain.attrs
+    depth = -ds["z_face"].values[::-1]  # surface first
+    np.testing.assert_allclose(depth[:11], np.arange(11.0))  # 1 m to 10 m
+    np.testing.assert_allclose(depth[11:19], np.arange(15.0, 51.0, 5.0))  # 5 m to 50 m
+    np.testing.assert_allclose(depth[19:], [75.0, 100.0])  # 25 m to the 100 m bed
+    u = ds["u"].values
+    np.testing.assert_allclose(u[np.isfinite(u)], U, rtol=1e-6)
+
+
 def test_a_named_donor_has_its_own_store_and_never_falls_back(monkeypatch, tmp_path):
     from forcingkit.fetchers import hycom
 

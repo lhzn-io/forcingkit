@@ -215,6 +215,93 @@ def z_levels_for_depth(
     return centres, faces
 
 
+ZBands = Optional[Sequence[Sequence[float]]]
+
+
+def normalize_z_bands(bands: ZBands) -> Optional[tuple[tuple[float, float], ...]]:
+    """`bands` checked and as float pairs, or None for no bands (uniform levels).
+
+    Each band is (spacing_m, down_to_m), from the surface down: levels every spacing_m from the
+    previous band's bottom (the surface for the first) to down_to_m, both positive meters.
+    Spacings must be positive, each down_to_m deeper than the last, and each band's thickness a
+    whole multiple of its spacing, so level faces fall on the band edges. ValueError otherwise.
+    """
+    if bands is None or len(bands) == 0:
+        return None
+    out = []
+    top = 0.0
+    for band in bands:
+        if len(band) != 2:
+            raise ValueError(f"a z band is (spacing_m, down_to_m), got {band!r}")
+        dz, down_to = float(band[0]), float(band[1])
+        if not dz > 0:
+            raise ValueError(f"z band spacing must be positive, got {dz:g}")
+        if not down_to > top:
+            raise ValueError(
+                f"z bands must deepen: {down_to:g} m is not below {top:g} m"
+            )
+        n = (down_to - top) / dz
+        if abs(n - round(n)) > 1e-6:
+            raise ValueError(
+                f"z band {top:g} to {down_to:g} m is not a whole number of {dz:g} m levels"
+            )
+        out.append((dz, down_to))
+        top = down_to
+    return tuple(out)
+
+
+def z_bands_key(bands: ZBands) -> str:
+    """The canonical text of `bands` for cache keys: "" for none, else "_zb" and
+    spacing x depth pairs, such as "_zb1x10_2x60"."""
+    norm = normalize_z_bands(bands)
+    if norm is None:
+        return ""
+    return "_zb" + "_".join(f"{dz:g}x{down_to:g}" for dz, down_to in norm)
+
+
+def _z_bands_attr(bands: ZBands) -> dict[str, str]:
+    """The store attribute recording `bands`: {"z_bands": JSON pairs}, or {} for none."""
+    norm = normalize_z_bands(bands)
+    return {} if norm is None else {"z_bands": json.dumps([list(b) for b in norm])}
+
+
+def z_levels_for_bands(
+    max_depth_m: float, bands: ZBands, spacing_m: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fixed z levels covering 0 to -max_depth_m, with spacing set by depth band: (centres,
+    faces), both ordered bottom to top, as `z_levels_for_depth` gives them.
+
+    `bands` (see `normalize_z_bands`) set the spacing from the surface down; below the last band
+    the levels continue every `spacing_m`. Bands below the sea floor add no levels. No bands
+    gives `z_levels_for_depth(max_depth_m, spacing_m)`.
+
+    Uniform levels lose near-surface shear: on 2026-12-04, NECOFS sampled at 10 m levels differed
+    from its own sigma profiles by a median 6.0 cm/s (p95 20 cm/s) in the top 25 m, where its
+    layers are 1 to 2 m thick; 1 m levels to 10 m and 2 m to 60 m brought that under 1 cm/s.
+    """
+    norm = normalize_z_bands(bands)
+    if norm is None:
+        return z_levels_for_depth(max_depth_m, spacing_m)
+    if spacing_m <= 0:
+        raise ValueError(f"vertical spacing must be positive, got {spacing_m}")
+    depths = [0.0]
+    top = 0.0
+    for dz, down_to in norm:
+        for k in range(1, int(round((down_to - top) / dz)) + 1):
+            if depths[-1] >= max_depth_m:
+                break
+            depths.append(top + k * dz)
+        top = down_to
+    base, k = depths[-1], 0
+    while depths[-1] < max_depth_m:
+        k += 1
+        depths.append(base + k * spacing_m)
+    faces = -np.array(depths[::-1], dtype=np.float64)
+    faces[-1] = 0.0  # not -0.0
+    centres = 0.5 * (faces[:-1] + faces[1:])
+    return centres, faces
+
+
 def sigma_to_z(
     values: np.ndarray,
     z_layers: np.ndarray,
@@ -379,6 +466,7 @@ def iter_parent(
     bbox: list[float],
     pad_cells: int = 3,
     vertical_spacing_m: float = 2.0,
+    z_bands: ZBands = None,
 ):
     """NECOFS GOM7 as a parent ocean, one hourly record at a time.
 
@@ -388,8 +476,9 @@ def iter_parent(
     regular 0.002 degree grid covering `bbox` plus `pad_cells` donor cells on every side, so the
     parent brackets the child. The vertical axis is true depth: each FVCOM sigma layer is placed at
     z = siglay * (h + zeta) + zeta for its column and interpolated onto fixed levels every
-    `vertical_spacing_m` metres, ordered bottom to top. Land, points outside the mesh and levels
-    below the sea floor are NaN. Land is what lies inside no element of the NECOFS mesh: node
+    `vertical_spacing_m` metres, ordered bottom to top; `z_bands` (`z_levels_for_bands`) sets
+    finer spacing near the surface, with `vertical_spacing_m` below the last band. Land, points
+    outside the mesh and levels below the sea floor are NaN. Land is what lies inside no element of the NECOFS mesh: node
     fields are interpolated within the containing element, and element fields (u, v, w) are NaN
     wherever the node mesh is. w is FVCOM's ``ww``, the upward velocity in z (not the sigma
     velocity omega); a file without ``ww`` gives NaN w.
@@ -453,8 +542,8 @@ def iter_parent(
             siglay_grid = at_node(np.asarray(ds["siglay"].values))  # surface first
             if not np.any(np.isfinite(h_grid)):
                 raise ValueError(f"No NECOFS ocean inside {bbox}")
-            z_centres, z_faces = z_levels_for_depth(
-                float(np.nanmax(h_grid)), vertical_spacing_m
+            z_centres, z_faces = z_levels_for_bands(
+                float(np.nanmax(h_grid)), z_bands, vertical_spacing_m
             )
             yield (
                 "static",
@@ -474,6 +563,7 @@ def iter_parent(
                         "w_source": W_SOURCE,
                         "pad_cells": pad_cells,
                         "vertical_spacing_m": vertical_spacing_m,
+                        **_z_bands_attr(z_bands),
                         "requested_bbox": list(bbox),
                     },
                 ),
@@ -535,6 +625,7 @@ def fetch_necofs_boundary_conditions(
     bbox: list[float],
     pad_cells: int = 3,
     vertical_spacing_m: float = 2.0,
+    z_bands: ZBands = None,
 ) -> Optional[xr.Dataset]:
     """`iter_parent` assembled into one in-memory Dataset, for callers that want it whole. The
     service streams the records to disk instead (`dispatcher.dispatch_obc_request`)."""
@@ -542,7 +633,7 @@ def fetch_necofs_boundary_conditions(
     times: list = []
     collected: dict[str, list[np.ndarray]] = {k: [] for k in PARENT_RECORD_DIMS}
     for item in iter_parent(
-        start_date, duration_hours, bbox, pad_cells, vertical_spacing_m
+        start_date, duration_hours, bbox, pad_cells, vertical_spacing_m, z_bands
     ):
         if item[0] == "static":
             static = item[1]

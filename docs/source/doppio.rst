@@ -114,7 +114,8 @@ levels, 6 MB) took 45 s from Rutgers on 2026-11-17, and 0.1 s from the cache.
 Parent ocean
 ------------
 
-``doppio.iter_parent(start_date, duration_hours, bbox, pad_cells, vertical_spacing_m)`` streams
+``doppio.iter_parent(start_date, duration_hours, bbox, pad_cells, vertical_spacing_m, z_bands)``
+streams
 Doppio in the parent-ocean layout NECOFS writes (schema ``z-v3``, :doc:`necofs`): ``u``, ``v``,
 ``w``, ``temp``, ``salt`` on ``(time, z, lat, lon)``, ``zeta`` on ``(time, lat, lon)``, and
 ``h``, ``mask``, ``z_face``, with the same units and standard names, so a store from either
@@ -140,7 +141,8 @@ donor and their store ids. Steps:
    with a land cell center is NaN, so the coast is drawn up to one cell conservatively.
 3. **Vertical.** Each s-level sits at ``siglay * (h + zeta) + zeta`` for its column and is
    interpolated onto fixed levels every ``vertical_spacing_m`` (``necofs.sigma_to_z``), bottom to
-   top; levels below the sea floor are NaN.
+   top, or finer near the surface with ``z_bands`` (:doc:`necofs`, "Near-surface levels");
+   levels below the sea floor are NaN.
 
 The store records ``w_source = "model"``, ``doppio_product``, ``doppio_url``, ``citation``
 and ``horizontal_spacing_deg``; ``forcingkit:donor`` in its STAC Item is ``doppio``.
