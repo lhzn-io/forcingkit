@@ -535,6 +535,7 @@ def iter_parent(
     pad_cells: int = 3,
     vertical_spacing_m: float = 2.0,
     reader=None,
+    z_bands: necofs.ZBands = None,
 ):
     """Doppio as a parent ocean, one hourly record at a time, in the NECOFS layout (z-v3).
 
@@ -544,7 +545,8 @@ def iter_parent(
     centers and rotated to east and north; w is ROMS's w averaged to the layer centers),
     interpolated linearly from the curvilinear cell centers onto a regular grid every
     `PARENT_SPACING_DEG` covering `bbox` plus `pad_cells` grid steps on every side, then from the
-    s-levels onto fixed z levels every `vertical_spacing_m` meters, bottom to top, with each
+    s-levels onto fixed z levels every `vertical_spacing_m` meters (finer near the surface with
+    `z_bands`, `necofs.z_levels_for_bands`), bottom to top, with each
     layer at z = siglay * (h + zeta) + zeta for its column (`necofs.sigma_to_z`). A target point
     in a triangle with a land cell center, outside the read cells, or below the sea floor is NaN.
 
@@ -609,8 +611,8 @@ def iter_parent(
                 raise ValueError(f"No Doppio ocean inside {list(bbox)}")
             n_lay = vol.sizes["siglay"]
             siglay_grid = interp(np.asarray(vol["siglay"].values).reshape(n_lay, -1))
-            z_centres, z_faces = necofs.z_levels_for_depth(
-                float(np.nanmax(h_grid)), vertical_spacing_m
+            z_centres, z_faces = necofs.z_levels_for_bands(
+                float(np.nanmax(h_grid)), z_bands, vertical_spacing_m
             )
             static = necofs._parent_static(
                 lon_axis,
@@ -630,6 +632,7 @@ def iter_parent(
                     "w_source": W_SOURCE,
                     "pad_cells": pad_cells,
                     "vertical_spacing_m": vertical_spacing_m,
+                    **necofs._z_bands_attr(z_bands),
                     "horizontal_spacing_deg": d,
                     "requested_bbox": [float(b) for b in bbox],
                     "vertical_datum": "model mean sea level (the source metadata states "

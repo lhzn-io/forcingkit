@@ -133,7 +133,7 @@ How forcingkit reads it
 -----------------------
 
 ``forcingkit.fetchers.necofs.iter_parent(start_date, duration_hours, bbox, pad_cells=3,
-vertical_spacing_m=2.0)`` is a generator; the dispatcher writes what it yields straight to disk.
+vertical_spacing_m=2.0, z_bands=None)`` is a generator; the dispatcher writes what it yields straight to disk.
 
 1. **File choice.** For each hour the fetcher picks the history file that holds it and probes
    it (an HTTP request for its ``.dds``, 5 s timeout). If that probe fails, it probes the monthly
@@ -155,7 +155,8 @@ vertical_spacing_m=2.0)`` is a generator; the dispatcher writes what it yields s
    surface: :math:`z = \sigma (h + \zeta) + \zeta`. Fields are interpolated linearly onto fixed
    levels every ``vertical_spacing_m`` metres, from the surface to the deepest bed in the box.
    Above the shallowest layer centre the top value is used, below the deepest one the bottom
-   value; levels below the local bed are NaN.
+   value; levels below the local bed are NaN. ``z_bands`` sets finer levels near the surface
+   (`Near-surface levels`_).
 5. **Records.** ``duration_hours`` hourly records from ``start_date``, computed in parallel
    (``FORCINGKIT_MAX_WORKERS`` threads, default 4) in batches of that size, so memory holds at
    most that many hours at once.
@@ -216,8 +217,8 @@ Output: the ``z-v3`` parent store
 
 Records are Float32, one Zarr chunk per hour. ``time`` is encoded as seconds since the first
 record. Store attributes record ``schema = "z-v3"``, ``complete = true``, ``records``,
-``requested_bbox``, ``pad_cells``, ``vertical_spacing_m``, ``duration_hours``, ``sponge_cells``
-and ``source``. Before publishing, the writer checks that the record count equals
+``requested_bbox``, ``pad_cells``, ``vertical_spacing_m``, ``z_bands`` (when the request set
+them, as JSON pairs), ``duration_hours``, ``sponge_cells`` and ``source``. Before publishing, the writer checks that the record count equals
 ``duration_hours`` and that the records are hourly and contiguous. Records are written to a
 partial store beside the final path, which is renamed into place only when complete, so a reader
 never sees a store still being written.
@@ -255,7 +256,10 @@ Fields of the request that shape a NECOFS store:
      - Donor cells (0.002 degree each) added beyond the box on every side.
    * - ``vertical_spacing_m``
      - 2.0
-     - Spacing of the fixed z levels.
+     - Spacing of the fixed z levels, or below the last band when ``z_bands`` is set.
+   * - ``z_bands``
+     - none
+     - ``[spacing_m, down_to_m]`` pairs from the surface down (`Near-surface levels`_).
    * - ``allow_donor_fallback``
      - true
      - When false, a NECOFS failure is an error rather than a hand-off to the next donor.
@@ -454,10 +458,34 @@ Notes and limits
   part of its velocity from centroids on the far side. Scalars do not have this problem, since
   they are interpolated within the mesh elements themselves.
 
+Near-surface levels
+-------------------
+
+Uniform levels sample each sigma profile at their centres and draw straight lines between them,
+holding the top centre's value up to the surface. NECOFS's top layers are 1 to 2 m thick on the
+shelf, and in summer stratification its velocity at 1 m differs from that at 5 m by a median
+15 cm/s, so coarse uniform levels lose that shear. Compared on 2026-12-04 with NECOFS's own sigma
+profiles at the same points and hours (August 2022 and 2025, south of Georges Bank and the shelf
+break), 10 m levels differed by a median 6.0 cm/s (p95 20 cm/s) in the top 25 m, and the
+horizontal regrid by 0.2 cm/s at every depth. Uniform 2 m levels remove it, but a box reaching 2,000 m then
+needs 1,000 levels.
+
+``z_bands`` keeps the levels fine where the shear is and coarse below it: each
+``[spacing_m, down_to_m]`` pair sets the spacing from the previous band's bottom (the surface for
+the first) to ``down_to_m``, and ``vertical_spacing_m`` continues below the last band. Spacings
+must be positive, the bands must deepen, and each band must hold a whole number of its levels, so
+the faces fall on the band edges; anything else is a 400. Bands below the deepest bed add no
+levels. For example ``[[1, 10], [2, 60], [5, 150], [10, 300]]`` with ``vertical_spacing_m`` 25
+gives 130 levels for a box reaching 1,835 m (183 at a uniform 10 m), and the same comparison
+gave a p95 at or under 1 cm/s in every depth band. Requests without ``z_bands`` keep their
+store ids; bands add ``_zb`` and the pairs to the id. The store layout is unchanged, since
+``z`` and ``z_face`` describe any levels, so readers need no change.
+
 Tests
 -----
 
-``tests/unit/test_necofs_parent.py`` covers the z levels, the sigma-to-z interpolation (linear
+``tests/unit/test_necofs_parent.py`` covers the z levels (uniform and banded, and the refusal of
+malformed bands), the sigma-to-z interpolation (linear
 profiles reproduced, surface on top, NaN below the bed and on land, never zero), the choice of
 history file for each hour, the barycentric weights against SciPy's ``LinearNDInterpolator``, the
 mesh interpolation leaving land between elements NaN, the masking of element fields, the schema

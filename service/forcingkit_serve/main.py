@@ -154,6 +154,9 @@ class OBCRequest(BaseModel):
     # brackets the child, and the spacing of the fixed z levels.
     pad_cells: int = 3
     vertical_spacing_m: float = 2.0
+    # Finer levels near the surface: (spacing_m, down_to_m) bands from the surface down, with
+    # vertical_spacing_m below the last (necofs.z_levels_for_bands). None keeps uniform levels.
+    z_bands: list[tuple[float, float]] | None = None
     # A donor id ("necofs", "hycom", "doppio", ...) to use alone: no ranking and no fallback, and
     # an unknown id or a box outside its domain is a 400. None ranks the donors as before.
     donor: str | None = None
@@ -369,12 +372,15 @@ def _obc_hash_source(request: "OBCRequest", bbox_list: list, donor_id: str) -> s
     """The string an OBC store id is hashed from. Shared by /obc/cache and /obc so the two can
     never disagree; it includes the store schema, so a store built under an older schema is never
     served for a newer request."""
-    from forcingkit.fetchers.necofs import OBC_SCHEMA
+    from forcingkit.fetchers.necofs import OBC_SCHEMA, z_bands_key
 
     source = (
         f"{bbox_list}_{request.start_date}_{request.duration_hours}_{donor_id}_"
         f"{request.sponge_cells}_{request.include_tides}_{request.tidal_model}_obc_"
         f"{OBC_SCHEMA}_p{request.pad_cells}_dz{request.vertical_spacing_m}"
+        # Only bands change the id (ValueError for malformed ones), so stores without them keep
+        # theirs.
+        f"{z_bands_key(request.z_bands)}"
     )
     # A named donor has a store of its own: a ranked request for the same box may have fallen
     # back to another donor, and its store must never answer a request that named one.
@@ -481,6 +487,7 @@ def _build_obc(request: OBCRequest) -> Dict[str, Any]:
             pad_cells=request.pad_cells,
             vertical_spacing_m=request.vertical_spacing_m,
             donor=request.donor,
+            z_bands=request.z_bands,
         )
         status = "success"
     return {
