@@ -218,17 +218,20 @@ async def health_check() -> Dict[str, str]:
 async def purge_cache() -> Dict[str, str]:
     """Purges the forcing and IC data cache. Supports both GET (manual) and POST (UI).
 
-    The upstream archive (settings.upstream_archive) is kept when it lies inside the cache
-    directory: products cite its vintages, and SMAST may no longer serve a sealed vintage."""
+    The archives (settings.archive_roots: the upstream archive, the HF radar archive and a local
+    NWPS archive) are kept when they lie inside the cache directory: they hold data the servers
+    may no longer serve, and products cite them."""
     cache_dir = Path(settings.cache_dir()).expanduser()
     if os.path.exists(cache_dir):
         logger.info(f"Purging cache directory: {cache_dir}")
         try:
-            archive = Path(settings.upstream_archive()).expanduser().resolve()
+            archives = [
+                Path(a).expanduser().resolve() for a in settings.archive_roots()
+            ]
             for child in cache_dir.iterdir():
                 resolved = child.resolve()
-                if resolved == archive or resolved in archive.parents:
-                    continue  # the archive, or a directory holding it
+                if any(resolved == a or resolved in a.parents for a in archives):
+                    continue  # an archive, or a directory holding one
                 if child.is_dir() and not child.is_symlink():
                     shutil.rmtree(child)
                 else:

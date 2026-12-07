@@ -111,6 +111,22 @@ def hfradar_archive() -> str | None:
     return env("FORCINGKIT_HFRADAR_ARCHIVE") or None
 
 
+def hfradar_root() -> str:
+    """The HF radar archive's directory: FORCINGKIT_HFRADAR_ARCHIVE, else ``cache_dir("hfradar")``."""
+    return hfradar_archive() or cache_dir("hfradar")
+
+
+def archive_roots() -> list[str]:
+    """Local directories holding archives that a cache purge must keep: the upstream archive,
+    the HF radar archive and, when it is a local directory (a path or ``file://``), the NWPS
+    archive. Each holds data its servers may no longer serve, and products cite them."""
+    roots = [upstream_archive(), hfradar_root()]
+    nwps = nwps_archive()
+    if nwps and (nwps.startswith("file://") or "://" not in nwps):
+        roots.append(nwps.removeprefix("file://"))
+    return roots
+
+
 def erddap_timeouts() -> tuple[float, float]:
     """(connect, read) timeouts in seconds for ERDDAP profile reads
     (FORCINGKIT_ERDDAP_CONNECT_TIMEOUT, default 10; FORCINGKIT_ERDDAP_READ_TIMEOUT, default 60)."""

@@ -169,7 +169,7 @@ class LocalStore:
 
 def archive_root() -> str:
     """The archive's default root: FORCINGKIT_HFRADAR_ARCHIVE, else the cache's ``hfradar`` directory."""
-    return settings.hfradar_archive() or settings.cache_dir("hfradar")
+    return settings.hfradar_root()
 
 
 def dataset_url(grid: str) -> str:

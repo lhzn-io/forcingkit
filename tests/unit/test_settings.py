@@ -74,3 +74,20 @@ def test_topobathykit_url_reads_the_old_name(clean_env, monkeypatch):
             settings.env("TOPOBATHYKIT_URL", "http://localhost:9595")
             == "http://old:9595"
         )
+
+
+def test_archive_roots(clean_env, monkeypatch):
+    for name in (
+        "FORCINGKIT_UPSTREAM_ARCHIVE",
+        "FORCINGKIT_HFRADAR_ARCHIVE",
+        "FORCINGKIT_NWPS_ARCHIVE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("FORCINGKIT_CACHE_DIR", "/cache")
+    assert settings.archive_roots() == ["/cache/upstream", "/cache/hfradar"]
+    monkeypatch.setenv("FORCINGKIT_HFRADAR_ARCHIVE", "/archive/hfradar")
+    # A remote NWPS archive is not local, so the purge has nothing to keep for it.
+    monkeypatch.setenv("FORCINGKIT_NWPS_ARCHIVE", "gs://bucket/nwps")
+    assert settings.archive_roots() == ["/cache/upstream", "/archive/hfradar"]
+    monkeypatch.setenv("FORCINGKIT_NWPS_ARCHIVE", "file:///archive/nwps")
+    assert settings.archive_roots()[-1] == "/archive/nwps"

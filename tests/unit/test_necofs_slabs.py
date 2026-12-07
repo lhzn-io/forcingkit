@@ -463,7 +463,7 @@ def test_product_ids():
     assert necofs.necofs_product_id("/data/local.nc") == "necofs_file"
 
 
-def test_a_cache_purge_keeps_the_upstream_archive(monkeypatch, tmp_path):
+def test_a_cache_purge_keeps_the_archives(monkeypatch, tmp_path):
     import asyncio
     import sys
 
@@ -471,11 +471,24 @@ def test_a_cache_purge_keeps_the_upstream_archive(monkeypatch, tmp_path):
     from forcingkit_serve import main
 
     monkeypatch.setenv("FORCINGKIT_CACHE_DIR", str(tmp_path))
-    kept = tmp_path / "upstream" / "necofs" / "0123" / "file.json"
-    kept.parent.mkdir(parents=True)
-    kept.write_text("{}")
+    monkeypatch.delenv("FORCINGKIT_HFRADAR_ARCHIVE", raising=False)
+    # A local NWPS archive nested in a cache subdirectory keeps that directory.
+    monkeypatch.setenv("FORCINGKIT_NWPS_ARCHIVE", f"file://{tmp_path}/archive/nwps")
+    # The HF radar archive sits at its default place, the cache's hfradar directory.
+    kept = [
+        tmp_path / "upstream" / "necofs" / "0123" / "file.json",
+        tmp_path / "hfradar" / "2025" / "day.nc",
+        tmp_path / "archive" / "nwps" / "okx.grib2",
+    ]
+    for path in kept:
+        path.parent.mkdir(parents=True)
+        path.write_text("{}")
     (tmp_path / "obc_0123.zarr").mkdir()
     (tmp_path / "donor.nc").write_text("")
     asyncio.run(main.purge_cache())
-    assert [p.name for p in tmp_path.iterdir()] == ["upstream"]
-    assert kept.is_file()
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "archive",
+        "hfradar",
+        "upstream",
+    ]
+    assert all(path.is_file() for path in kept)
