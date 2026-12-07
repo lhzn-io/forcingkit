@@ -71,6 +71,28 @@ def max_workers(default: int = 4) -> int:
     return int(env("FORCINGKIT_MAX_WORKERS", str(default)) or default)
 
 
+def dap_max_concurrent(default: int = 4) -> int:
+    """OPeNDAP requests this process sends SMAST's THREDDS server at once, over all store builds
+    (FORCINGKIT_DAP_MAX_CONCURRENT, at least 1)."""
+    return max(1, int(env("FORCINGKIT_DAP_MAX_CONCURRENT", str(default)) or default))
+
+
+def upstream_archive() -> str:
+    """Where upstream data read for products is kept, by source and vintage
+    (FORCINGKIT_UPSTREAM_ARCHIVE). Products cite what they were built from, so the archive is
+    never evicted and should live where a cache purge cannot reach it. Unset or empty means
+    ``cache_dir("upstream")``."""
+    return env("FORCINGKIT_UPSTREAM_ARCHIVE") or cache_dir("upstream")
+
+
+def necofs_archive() -> bool:
+    """Whether NECOFS archive-file reads go through the upstream archive
+    (FORCINGKIT_NECOFS_ARCHIVE, default on; 0, false, no or off turns it off, and products then
+    cite no vintage)."""
+    value = (env("FORCINGKIT_NECOFS_ARCHIVE", "1") or "1").strip().lower()
+    return value not in ("0", "false", "no", "off")
+
+
 def job_workers(default: int = 2) -> int:
     """Store builds the job queue runs at once (FORCINGKIT_JOB_WORKERS)."""
     return int(env("FORCINGKIT_JOB_WORKERS", str(default)) or default)

@@ -11,6 +11,12 @@ import xarray as xr
 from typing import Any, Optional, Sequence
 from scipy.spatial import Delaunay
 from forcingkit import settings
+from forcingkit.fetchers.necofs_slabs import (
+    CHUNK_RECORDS,
+    SlabCache,
+    upstream_attrs,
+    utc_iso,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -69,6 +75,8 @@ NECOFS_HINDCAST_GOM3_LAST_YEAR = 2016
 # 00:00 record of the next month; that record is read from the next month's file.
 NECOFS_GOM_ARCHIVE_BASE = "http://www.smast.umassd.edu:8080/thredds/dodsC/models/fvcom/NECOFS/Archive/NECOFS_GOM"
 NECOFS_GOM_ARCHIVE_FIRST_YEAR = 2025
+# SMAST's GOM7 daily history (necofs_history/NECOFS_GOM7_YYYY_MM_DD.nc), from 2025; see get_necofs_url.
+NECOFS_HISTORY_BASE = "http://www.smast.umassd.edu:8080/thredds/dodsC/models/fvcom/NECOFS/Archive/necofs_history"
 # Monthly files seen to exist; only hits are remembered, since a month may be published later.
 _HINDCAST_PRESENT: set[str] = set()
 
@@ -117,6 +125,21 @@ def necofs_product(url: str) -> str:
     return "NECOFS file"
 
 
+def necofs_product_id(url: str) -> str:
+    """A short, stable identifier of the NECOFS product a file URL belongs to, for provenance
+    attributes and labels: ``necofs_gom7_forecast``, ``necofs_history``,
+    ``necofs_seaplan_hindcast``, ``necofs_gom7_archive`` or ``necofs_file``."""
+    if url == NECOFS_GOM7_URL:
+        return "necofs_gom7_forecast"
+    if "/necofs_history/" in url:
+        return "necofs_history"
+    if url.startswith(NECOFS_HINDCAST_BASE):
+        return "necofs_seaplan_hindcast"
+    if url.startswith(NECOFS_GOM_ARCHIVE_BASE):
+        return "necofs_gom7_archive"
+    return "necofs_file"
+
+
 def _dap_exists(url: str, timeout: float) -> bool:
     import requests
 
@@ -146,7 +169,7 @@ def get_necofs_url(target_dt: pd.Timestamp) -> str:
     file_dt = target_dt.normalize() + pd.Timedelta(days=1)
 
     date_str = file_dt.strftime("%Y_%m_%d")
-    history_url = f"http://www.smast.umassd.edu:8080/thredds/dodsC/models/fvcom/NECOFS/Archive/necofs_history/NECOFS_GOM7_{date_str}.nc"
+    history_url = f"{NECOFS_HISTORY_BASE}/NECOFS_GOM7_{date_str}.nc"
 
     if _dap_exists(history_url, timeout=5):
         logger.info(f"Using historic NECOFS GOM7 archive: {history_url}")
@@ -366,6 +389,18 @@ class Barycentric:
         self.inside = self.inside & inside
         return self
 
+    def columns(self) -> np.ndarray:
+        """The sorted point indices the inside targets take values from."""
+        return np.unique(self.vertices[self.inside])
+
+    def localize(self, columns: np.ndarray) -> "Barycentric":
+        """Index the vertices into `columns` (sorted, holding every vertex of an inside target,
+        as `columns()` gives them), so values can then be given at those points alone:
+        (..., columns.size) in place of (..., npoints). Same results either way."""
+        pos = np.searchsorted(columns, self.vertices)
+        self.vertices = np.where(self.inside[:, None], pos, 0)
+        return self
+
     def __call__(self, values: np.ndarray) -> np.ndarray:
         values = np.asarray(values, dtype=np.float64)
         out = np.einsum("...pk,pk->...p", values[..., self.vertices], self.weights)
@@ -467,6 +502,7 @@ def iter_parent(
     pad_cells: int = 3,
     vertical_spacing_m: float = 2.0,
     z_bands: ZBands = None,
+    upstream: Optional[list[dict[str, Any]]] = None,
 ):
     """NECOFS GOM7 as a parent ocean, one hourly record at a time.
 
@@ -482,6 +518,10 @@ def iter_parent(
     fields are interpolated within the containing element, and element fields (u, v, w) are NaN
     wherever the node mesh is. w is FVCOM's ``ww``, the upward velocity in z (not the sigma
     velocity omega); a file without ``ww`` gives NaN w.
+
+    `upstream`, when given, receives one entry per file read (`_upstream_entry`: the file, the
+    vintage of the upstream archive read and the records taken), before that file's records are
+    yielded; the service writes it to the store's ``upstream`` attribute.
 
     Raises rather than returning a short record: an unreachable archive file, a missing hour or a
     failed interpolation ends the delivery with an error.
@@ -508,6 +548,8 @@ def iter_parent(
     first_mesh: Optional[tuple[int, int]] = None
     h_grid = siglay_grid = None
     z_centres = None
+    # The mesh columns the interpolation reads: only these are read from the server.
+    nodes = elems = np.empty(0, dtype=np.int64)
     max_workers = settings.max_workers()
 
     current_dt = target_dt
@@ -524,6 +566,7 @@ def iter_parent(
             ds_times = ds_times.tz_convert("UTC").tz_localize(None)
 
         mesh_sizes = (int(ds.sizes["node"]), int(ds.sizes["nele"]))
+        cache = _slab_cache(dap_url, ds, ds_times)
         if at_node is None:
             first_mesh = mesh_sizes
             logger.info(
@@ -538,8 +581,24 @@ def iter_parent(
                 target_pts,
                 shape,
             ).restrict(at_node.inside)
-            h_grid = at_node(ds["h"].values)
-            siglay_grid = at_node(np.asarray(ds["siglay"].values))  # surface first
+            if not at_node.inside.any():
+                raise ValueError(f"No NECOFS ocean inside {bbox}")
+            # The box's own node and element columns. GOM7's numbering scatters a shelf box's
+            # columns over a span of 10^4 indices, so they are read as short runs (_read_columns);
+            # on 2026-12-07 a 0.6 x 0.35 degree box read 561 node and 1,115 element columns
+            # (0.8 MB per hour) where the whole domain is 275 MB per hour.
+            nodes = at_node.columns()
+            elems = at_elem.columns()
+            # No target inside the element triangulation: u, v and w are NaN, and one column is
+            # read so the arrays are not empty.
+            if elems.size == 0:
+                elems = np.zeros(1, dtype=np.int64)
+            at_node.localize(nodes)
+            at_elem.localize(elems)
+            h_grid = at_node(_file_columns(ds["h"], "node", nodes, None, None, cache))
+            siglay_grid = at_node(
+                _file_columns(ds["siglay"], "node", nodes, None, None, cache)
+            )  # surface first
             if not np.any(np.isfinite(h_grid)):
                 raise ValueError(f"No NECOFS ocean inside {bbox}")
             z_centres, z_faces = z_levels_for_bands(
@@ -583,38 +642,72 @@ def iter_parent(
                 f"{dap_url} lacks hourly records from {current_dt} "
                 f"(holds {ds_times[0]} to {ds_times[-1]})"
             )
-        logger.info(f"Extracting {len(wanted)} hours from {dap_url}...")
+        logger.info(
+            f"Extracting {len(wanted)} hours from {dap_url} "
+            f"({nodes.size} node and {elems.size} element columns"
+            f"{'' if cache is None else ', upstream archive ' + str(cache.root)})..."
+        )
+        started = utc_iso()
+        entry = _upstream_entry(
+            dap_url, ds, ds_times, cache, wanted[0], wanted[-1], started
+        )
+        if upstream is not None:
+            upstream.append(entry)
+        has_w = "ww" in ds.variables
 
-        def process(t_idx):
-            snap = ds.isel(time=int(t_idx))
-            zeta_t = at_node(snap["zeta"].values)
-            z_bottom = np.where(np.isfinite(zeta_t), -h_grid, np.nan)
-            z_layers = siglay_grid * (h_grid + zeta_t)[None] + zeta_t[None]
-            u = at_elem(snap["u"].values)
-            fields = {
-                "u": u,
-                "v": at_elem(snap["v"].values),
-                "w": at_elem(snap["ww"].values)
-                if "ww" in snap
-                else np.full_like(u, np.nan),
-                "temp": at_node(snap["temp"].values),
-                "salt": at_node(snap["salinity"].values),
-            }
-            out = {
-                k: sigma_to_z(v, z_layers, z_bottom, z_centres).astype(np.float32)
-                for k, v in fields.items()
-            }
-            out["zeta"] = zeta_t.astype(np.float32)
-            return out
-
-        # In batches of max_workers, so at most that many records are held at once.
+        # The records are read in blocks of up to CHUNK_RECORDS aligned with the file (the upstream
+        # archive's entries): one hyperslab per column run and variable for the block's records
+        # in the window, not one per hour.
+        block_of = idx // CHUNK_RECORDS
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-            for b in range(0, len(idx), max_workers):
-                batch = idx[b : b + max_workers]
-                for t, out in zip(
-                    wanted[b : b + len(batch)], executor.map(process, batch)
-                ):
-                    yield ("record", t, out)
+            for blk in np.unique(block_of):
+                pos = np.flatnonzero(block_of == blk)
+                t_lo, t_hi = int(idx[pos[0]]), int(idx[pos[-1]]) + 1
+
+                def read(name, dim, cols, t_lo=t_lo, t_hi=t_hi):
+                    return _file_columns(ds[name], dim, cols, t_lo, t_hi, cache)
+
+                block = {
+                    "u": read("u", "nele", elems),
+                    "v": read("v", "nele", elems),
+                    "w": read("ww", "nele", elems) if has_w else None,
+                    "temp": read("temp", "node", nodes),
+                    "salt": read("salinity", "node", nodes),
+                    "zeta": read("zeta", "node", nodes),
+                }
+                # The block's records are read: the entry's retrieval range now covers them.
+                entry["retrieved_utc"] = _retrieved_utc(cache, started)
+
+                def process(row, block=block):
+                    zeta_t = at_node(block["zeta"][row])
+                    z_bottom = np.where(np.isfinite(zeta_t), -h_grid, np.nan)
+                    z_layers = siglay_grid * (h_grid + zeta_t)[None] + zeta_t[None]
+                    u = at_elem(block["u"][row])
+                    w = block["w"]
+                    fields = {
+                        "u": u,
+                        "v": at_elem(block["v"][row]),
+                        "w": np.full_like(u, np.nan) if w is None else at_elem(w[row]),
+                        "temp": at_node(block["temp"][row]),
+                        "salt": at_node(block["salt"][row]),
+                    }
+                    out = {
+                        k: sigma_to_z(v, z_layers, z_bottom, z_centres).astype(
+                            np.float32
+                        )
+                        for k, v in fields.items()
+                    }
+                    out["zeta"] = zeta_t.astype(np.float32)
+                    return out
+
+                rows = idx[pos] - t_lo
+                # In batches of max_workers, so at most that many records are held at once.
+                for b in range(0, len(rows), max_workers):
+                    batch = rows[b : b + max_workers]
+                    for t, out in zip(
+                        wanted[pos[b : b + len(batch)]], executor.map(process, batch)
+                    ):
+                        yield ("record", t, out)
 
         current_dt = wanted[-1] + pd.Timedelta(hours=1)
 
@@ -627,13 +720,21 @@ def fetch_necofs_boundary_conditions(
     vertical_spacing_m: float = 2.0,
     z_bands: ZBands = None,
 ) -> Optional[xr.Dataset]:
-    """`iter_parent` assembled into one in-memory Dataset, for callers that want it whole. The
-    service streams the records to disk instead (`dispatcher.dispatch_obc_request`)."""
+    """`iter_parent` assembled into one in-memory Dataset, for callers that want it whole, with
+    the files and vintages read in its ``upstream`` attribute (JSON). The service streams the
+    records to disk instead (`dispatcher.dispatch_obc_request`)."""
     static = None
     times: list = []
+    upstream: list[dict[str, Any]] = []
     collected: dict[str, list[np.ndarray]] = {k: [] for k in PARENT_RECORD_DIMS}
     for item in iter_parent(
-        start_date, duration_hours, bbox, pad_cells, vertical_spacing_m, z_bands
+        start_date,
+        duration_hours,
+        bbox,
+        pad_cells,
+        vertical_spacing_m,
+        z_bands,
+        upstream=upstream,
     ):
         if item[0] == "static":
             static = item[1]
@@ -652,6 +753,7 @@ def fetch_necofs_boundary_conditions(
     ).assign_coords(time=times)
     for name, (unit, standard_name) in PARENT_UNITS.items():
         ds_out[name].attrs.update(units=unit, standard_name=standard_name)
+    ds_out.attrs.update(upstream_attrs(upstream))
     return ds_out
 
 
@@ -942,6 +1044,17 @@ OUTSIDE_SUBSET = -2  # the neighbour exists but lies outside the subset
 USER_AGENT = "forcingkit (+https://github.com/lhzn-io/forcingkit)"
 _SESSION = None
 _SESSION_LOCK = threading.Lock()
+_DAP_SLOTS: Optional[threading.BoundedSemaphore] = None
+
+
+def _dap_slots() -> threading.BoundedSemaphore:
+    """The process-wide cap on concurrent data reads from SMAST (settings.dap_max_concurrent): a
+    store build's column runs and several builds at once all share it."""
+    global _DAP_SLOTS
+    with _SESSION_LOCK:
+        if _DAP_SLOTS is None:
+            _DAP_SLOTS = threading.BoundedSemaphore(settings.dap_max_concurrent())
+    return _DAP_SLOTS
 
 
 def _open_dap(url: str) -> xr.Dataset:
@@ -1194,10 +1307,12 @@ def _read_columns(
             slab["time"] = t_slice
         if ks is not None:
             slab["siglay"] = ks
-        return np.asarray(da.isel(slab).values)[..., sel - a]
+        with _dap_slots():
+            return np.asarray(da.isel(slab).values)[..., sel - a]
 
     jobs = [(run, ks) for ks in layer_runs for run in runs]
-    with concurrent.futures.ThreadPoolExecutor(settings.max_workers()) as pool:
+    workers = max(1, min(settings.max_workers(), len(jobs)))
+    with concurrent.futures.ThreadPoolExecutor(workers) as pool:
         blocks = list(pool.map(fetch, jobs))
     # Columns joined within each layer run, then the layer runs stacked along the layer axis.
     per = len(runs)
@@ -1206,6 +1321,134 @@ def _read_columns(
     ]
     out = parts[0] if len(parts) == 1 else np.concatenate(parts, axis=-2)
     return out.astype(np.float32, copy=False)
+
+
+def _immutable_url(url: str) -> bool:
+    """Whether `url` is an archive file SMAST writes once (the Seaplan hindcast, the monthly GOM7
+    archive, the GOM7 daily history), whose columns the upstream archive keeps. The rolling forecast
+    is rewritten every cycle and is not."""
+    return str(url).startswith(
+        tuple(
+            base + "/"
+            for base in (
+                NECOFS_HINDCAST_BASE,
+                NECOFS_GOM_ARCHIVE_BASE,
+                NECOFS_HISTORY_BASE,
+            )
+        )
+    )
+
+
+def _slab_cache(
+    url: str, ds: xr.Dataset, times: pd.DatetimeIndex
+) -> Optional[SlabCache]:
+    """The upstream archive of the opened archive file `url` at its current vintage (see
+    `necofs_slabs`), or None for the rolling forecast, a local file, or with
+    FORCINGKIT_NECOFS_ARCHIVE off.
+
+    The vintage's fingerprint is the time axis (length and ends), the mesh sizes and the global
+    attributes, all already read when the file was opened, so checking it costs no request.
+    SMAST's ``history`` attribute names when ncrcat wrote the file, so a rewritten file changes
+    it."""
+    if not settings.necofs_archive() or not _immutable_url(url) or len(times) == 0:
+        return None
+    digest = hashlib.sha256(url.encode()).hexdigest()[:16]
+    return SlabCache(
+        Path(settings.upstream_archive()) / "necofs" / digest,
+        _fingerprint(url, ds, times),
+        meta={"url": url, "product": necofs_product(url)},
+    )
+
+
+def _fingerprint(url: str, ds: xr.Dataset, times: pd.DatetimeIndex) -> dict[str, Any]:
+    return {
+        "url": url,
+        "time": [len(times), str(times[0]), str(times[-1])] if len(times) else [0],
+        "sizes": {
+            d: int(ds.sizes[d]) for d in ("node", "nele", "siglay") if d in ds.sizes
+        },
+        "attrs": {str(k): str(v) for k, v in sorted(ds.attrs.items())},
+    }
+
+
+def _upstream_entry(
+    url: str,
+    ds: xr.Dataset,
+    times: pd.DatetimeIndex,
+    cache: Optional[SlabCache],
+    first: pd.Timestamp,
+    last: pd.Timestamp,
+    started: str,
+) -> dict[str, Any]:
+    """One entry of a product's ``upstream`` attribute: the file, its product (``product_id``,
+    see `necofs_product_id`, and a longer ``product`` name), the vintage read (None when the file
+    is not archived, for the rolling forecast and local files), the records taken from it, and
+    ``retrieved_utc``: [first, last] time those records were fetched from the server (see
+    `_retrieved_utc`). An unarchived file is identified by its first record and a digest of its
+    fingerprint instead."""
+    entry: dict[str, Any] = {
+        "url": url,
+        "product_id": necofs_product_id(url),
+        "product": necofs_product(url),
+        "vintage": None if cache is None else cache.vintage,
+        "records": [first.isoformat(), last.isoformat()],
+        "retrieved_utc": _retrieved_utc(cache, started),
+    }
+    if cache is None:
+        text = json.dumps(_fingerprint(url, ds, times), sort_keys=True, default=str)
+        entry["first_record"] = times[0].isoformat() if len(times) else None
+        entry["fingerprint_digest"] = hashlib.sha256(text.encode()).hexdigest()[:8]
+    return entry
+
+
+def _retrieved_utc(cache: Optional[SlabCache], started: str) -> list[str]:
+    """[first, last] time (ISO 8601 UTC) at which a file's records were fetched from the server:
+    from the upstream archive, which stamps each record and column when it is fetched, so a build
+    served from the archive names the original download; otherwise (the rolling forecast, a local
+    file, or before any record was read) from `started`, when this read began, to now."""
+    retrieved = None if cache is None else cache.retrieved_utc()
+    return retrieved if retrieved is not None else [started, utc_iso()]
+
+
+def _file_columns(
+    da: xr.DataArray,
+    dim: str,
+    idx: np.ndarray,
+    t_lo: Optional[int],
+    t_hi: Optional[int],
+    cache: Optional[SlabCache],
+) -> np.ndarray:
+    """`da` at the sorted column indices `idx` of `dim`, every layer, for the file's records
+    t_lo to t_hi - 1: (t_hi - t_lo, ..., idx.size); for a static variable (t_lo and t_hi None),
+    (..., idx.size). With `cache`, through it, reading from the server only the columns and
+    records its entries lack. Without, straight from the file."""
+    if t_lo is None or t_hi is None:
+        if cache is None:
+            return _read_columns(da, dim, idx, None)
+        return cache.columns(
+            str(da.name), idx, None, lambda miss, _: _read_columns(da, dim, miss, None)
+        )
+    if cache is None:
+        return _read_columns(da, dim, idx, slice(t_lo, t_hi))
+    n_time = int(da.sizes["time"])
+    blocks = []
+    for c in range(t_lo // CHUNK_RECORDS, (t_hi - 1) // CHUNK_RECORDS + 1):
+        c0 = c * CHUNK_RECORDS
+        length = min(CHUNK_RECORDS, n_time - c0)
+        records = slice(max(t_lo, c0) - c0, min(t_hi, c0 + length) - c0)
+        blocks.append(
+            cache.columns(
+                str(da.name),
+                idx,
+                c,
+                lambda miss, rec, c0=c0: _read_columns(
+                    da, dim, miss, slice(c0 + rec.start, c0 + rec.stop)
+                ),
+                records,
+                length,
+            )
+        )
+    return blocks[0] if len(blocks) == 1 else np.concatenate(blocks, axis=0)
 
 
 VOLUME_VARIABLE_ATTRS = {
@@ -1305,17 +1548,24 @@ def _subset_volume(
     t_idx, wanted = t_idx[keep], wanted[keep]
     t0, t1 = int(t_idx.min()), int(t_idx.max())
     t_slice, rows = slice(t0, t1 + 1), t_idx - t0
+    started = utc_iso()
+    # Reads of every layer (and zeta, h, siglay, siglev) go through the upstream archive; a layer
+    # selection reads its layers straight from the file, since the cache keeps whole columns.
+    cache = _slab_cache(url, ds, times)
+
+    def columns(name, dim, idx, layered=True):
+        if ks is not None and layered:
+            return _read_columns(ds[name], dim, idx, t_slice, ks)[rows]
+        return _file_columns(ds[name], dim, idx, t0, t1 + 1, cache)[rows]
 
     def at_elements(name):
-        return _read_columns(ds[name], "nele", elems, t_slice, ks)[rows]
+        return columns(name, "nele", elems)
 
     def at_nodes(name, layered=True):
-        return _read_columns(ds[name], "node", nodes, t_slice, ks if layered else None)[
-            rows
-        ]
+        return columns(name, "node", nodes, layered)
 
     def static_nodes(name):
-        return _read_columns(ds[name], "node", nodes, None)
+        return _file_columns(ds[name], "node", nodes, None, None, cache)
 
     def coord(name, idx):
         return np.asarray(mesh[name], dtype=np.float64)[idx]
@@ -1371,6 +1621,9 @@ def _subset_volume(
             "variables": list(names),
             "schema": VOLUME_SCHEMA,
             "crs_xy": "EPSG:26984",
+            **upstream_attrs(
+                [_upstream_entry(url, ds, times, cache, wanted[0], wanted[-1], started)]
+            ),
         }
     )
     logger.info(
@@ -1555,6 +1808,7 @@ def volume(
             groups.append((url, [t]))
 
     parts: list[xr.Dataset] = []
+    upstream: list[dict[str, Any]] = []
     seen: set[pd.Timestamp] = set()
     for url, ts in groups:
         hours = int((ts[-1] - ts[0]) / pd.Timedelta(hours=1)) + 1
@@ -1571,6 +1825,10 @@ def volume(
         seen.update(fresh)
         if fresh:
             parts.append(part.sel(time=fresh))
+            # The part's own entry (a reader for tests may give none), narrowed to the hours used.
+            for entry in json.loads(part.attrs.get("upstream", "[]")):
+                entry["records"] = [min(fresh).isoformat(), max(fresh).isoformat()]
+                upstream.append(entry)
     missing = wanted.difference(pd.DatetimeIndex(sorted(seen)))
     if len(missing):
         raise RuntimeError(
@@ -1584,6 +1842,8 @@ def volume(
     out.attrs = dict(parts[0].attrs)
     out.attrs.pop("url", None)
     out.attrs["urls"] = [url for url, _ in groups]
+    out.attrs.pop("upstream_retrieved_utc", None)
+    out.attrs.update(upstream_attrs(upstream))
 
     if path is not None:
         tmp = path + ".partial"

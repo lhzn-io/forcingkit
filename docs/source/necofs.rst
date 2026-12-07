@@ -164,6 +164,71 @@ vertical_spacing_m=2.0, z_bands=None)`` is a generator; the dispatcher writes wh
 Any unreachable file, missing hour or failed interpolation raises. The writer then deletes the
 partial store, so a store either has every requested hour or does not exist.
 
+Upstream reads and the upstream archive
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Only the mesh columns the interpolation uses are read: the nodes of the elements that contain a
+target point and the element centroids of the triangles around them. Through 0.27.0 each hour read
+``u``, ``v``, ``ww`` on all 371,290 elements and ``temp``, ``salinity``, ``zeta`` on all 207,081
+nodes, about 275 MB; a 0.6 x 0.35 degree shelf box needs 561 node and 1,115 element columns,
+about 0.8 MB. GOM7 numbers a shelf box's columns across a span of 10,000 to 30,000 indices, so
+they are read as short runs (gaps up to 256 merged), for up to 24 records per request. The values
+are identical to the whole-domain read.
+
+SMAST's read time follows the records and layers a request touches more than its bytes: on
+2026-12-07 a cold 6 h parent build took 8.3 to 8.8 s per hour against 9.3 to 9.9 s with whole
+fields. What saves time is not reading again. Columns read from the three archive products
+(Seaplan hindcast, monthly GOM7 archive, GOM7 daily history) are kept in the upstream archive,
+``$FORCINGKIT_UPSTREAM_ARCHIVE`` (default ``$FORCINGKIT_CACHE_DIR/upstream``):
+
+.. code-block:: text
+
+   necofs/<url digest>/
+       file.json                   url, product, vintages in order, current vintage
+       v20261207T140542Z-aae82416/ first seen (UTC) and fingerprint digest
+           fingerprint.json        the fingerprint, first_seen, last_verified (daily)
+           u/00000.npz ...         per variable and block of 24 records: columns, fetch times, values
+           h/static.npz ...        static variables
+           sealed.json             once superseded: sealed time and sha256 of every entry
+
+A later build (another ``z_bands``, a dr and a pin pass over overlapping boxes, a native volume)
+reads only the columns and records missing; the same 6 h built from the archive took 1.6 s per
+hour, nearly all of it interpolation. The rolling forecast is rewritten every cycle and is not
+archived.
+
+A vintage is identified by a fingerprint: the time axis (length and ends), the mesh sizes and the
+global attributes, all read when the file is opened, so checking it costs no request. SMAST's
+``history`` attribute records when ``ncrcat`` wrote the file. When a file's fingerprint changes,
+its current vintage is sealed (entries made read-only, a sha256 manifest written) and kept, and a
+new vintage becomes current, with a warning naming the attributes that changed. Within a vintage
+entries only grow: the value of a column and record, once written, never changes. Nothing is
+evicted, and the service's cache purge leaves the archive in place; a 0.6 x 0.35 degree box takes
+about 20 MB per day of records. ``FORCINGKIT_NECOFS_ARCHIVE=0`` turns the archive off.
+
+Every product names its upstream bytes. Parent stores (``iter_parent`` through the service, and
+``fetch_necofs_boundary_conditions``) and volumes carry an ``upstream`` attribute, a JSON list
+with one entry per file read:
+
+.. code-block:: json
+
+   [{"url": ".../necofs_history/NECOFS_GOM7_2025_08_30.nc", "product_id": "necofs_history",
+     "product": "GOM7 daily history", "vintage": "v20261207T140542Z-aae82416",
+     "records": ["2025-08-29T16:00:00", "2025-08-29T20:00:00"],
+     "retrieved_utc": ["2026-12-07T14:05:42+00:00", "2026-12-07T14:05:49+00:00"]}]
+
+``product_id`` is one of ``necofs_history``, ``necofs_gom7_archive``, ``necofs_seaplan_hindcast``,
+``necofs_gom7_forecast`` and ``necofs_file``. ``retrieved_utc`` is the first and last time the
+entry's records were fetched from SMAST. The archive stamps each record and column when it is
+fetched, so a product built later from the archive names the original download, not its own
+build time. A file that is not archived (the rolling forecast, a local file) has ``"vintage": null``,
+is named by its ``first_record`` and a ``fingerprint_digest`` instead, and has ``retrieved_utc``
+spanning its read. Two summary attributes sit beside ``upstream``: ``upstream_products``, the
+distinct ``product_id`` values in order of use, and ``upstream_retrieved_utc``, the [first, last]
+retrieval time over all entries. Stores built before the archive existed have none of the three.
+
+At most ``FORCINGKIT_DAP_MAX_CONCURRENT`` data requests (default 4) go to SMAST at once from one
+process, over all builds the job queue runs together.
+
 Output: the ``z-v3`` parent store
 ---------------------------------
 
@@ -377,7 +442,10 @@ otherwise ``volume`` raises. Results are cached as Zarr under
 window, and by the selection when there is one: a whole volume keeps the key it had before
 selections existed, and a selection never shares a key with a whole volume. Hyperslabs are fetched with ``FORCINGKIT_MAX_WORKERS`` threads. Even so, the 48 hours
 above (2,831 elements, 1,829 nodes, 45 layers, about 110 MB) took about five minutes from SMAST
-on 2026-10-22, almost all of it server round trips, and 0.1 s from the cache.
+on 2026-10-22, almost all of it server round trips, and 0.1 s from the cache. A volume of every
+layer from an archive file reads through the upstream archive (`Upstream reads and the upstream archive`_),
+so a new box or window reuses the columns an earlier one read; a ``layers`` selection reads its
+layers from the server.
 
 The service's volume job
 ~~~~~~~~~~~~~~~~~~~~~~~~

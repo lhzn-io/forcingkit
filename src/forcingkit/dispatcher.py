@@ -1,8 +1,10 @@
+import json
 import os
 import logging
 from typing import TYPE_CHECKING, Optional, Sequence
 import numpy as np
 from forcingkit import settings
+from forcingkit.fetchers.necofs_slabs import upstream_attrs
 
 if TYPE_CHECKING:
     import xarray as xr
@@ -226,7 +228,6 @@ def dispatch_obc_request(
     os.makedirs(obc_cache_dir, exist_ok=True)
 
     import hashlib
-    import json
 
     if not zarr_path:
         key_str = f"obc_{start_date}_{duration_hours}_{bbox[0]}_{bbox[1]}_{bbox[2]}_{bbox[3]}_s{sponge_cells}_{include_tides}_{tidal_model}_{OBC_SCHEMA}_p{pad_cells}_dz{vertical_spacing_m}"
@@ -714,7 +715,6 @@ def dispatch_river_request(
 ) -> str:
     """Hourly discharge at each river mouth (`mouths`, else the listed mouths in `bbox`),
     streamed to `zarr_path`. `rivers` passes already-derived rivers (tests)."""
-    import json
 
     import pandas as pd
 
@@ -812,6 +812,10 @@ def _stream_parent(
     from forcingkit.zarr_stream import StreamingZarrWriter
 
     writer = None
+    # A donor that reports the upstream files and vintages it read (NECOFS) fills this list; the
+    # store records it as its ``upstream`` attribute (JSON), so a product names its inputs.
+    upstream: list[dict] = []
+    reports = _supported_kwargs(module.iter_parent, upstream=upstream)
     try:
         # Bands go by keyword and only when set, so a donor without them is called as before.
         for item in module.iter_parent(
@@ -821,6 +825,7 @@ def _stream_parent(
             pad_cells,
             vertical_spacing_m,
             **({"z_bands": z_bands} if z_bands else {}),
+            **reports,
         ):
             if item[0] == "static":
                 static = item[1]
@@ -848,6 +853,8 @@ def _stream_parent(
             writer.append(t, record)
         if writer is None:
             raise RuntimeError("the donor yielded no data")
+        if reports:
+            writer.attrs.update(upstream_attrs(upstream))
         return writer.close()
     except Exception:
         if writer is not None:

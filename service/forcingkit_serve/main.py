@@ -216,13 +216,23 @@ async def health_check() -> Dict[str, str]:
 
 @app.api_route("/api/v1/cache/purge", methods=["GET", "POST"])
 async def purge_cache() -> Dict[str, str]:
-    """Purges the forcing and IC data cache. Supports both GET (manual) and POST (UI)."""
+    """Purges the forcing and IC data cache. Supports both GET (manual) and POST (UI).
+
+    The upstream archive (settings.upstream_archive) is kept when it lies inside the cache
+    directory: products cite its vintages, and SMAST may no longer serve a sealed vintage."""
     cache_dir = Path(settings.cache_dir()).expanduser()
     if os.path.exists(cache_dir):
         logger.info(f"Purging cache directory: {cache_dir}")
         try:
-            shutil.rmtree(cache_dir)
-            os.makedirs(cache_dir, exist_ok=True)
+            archive = Path(settings.upstream_archive()).expanduser().resolve()
+            for child in cache_dir.iterdir():
+                resolved = child.resolve()
+                if resolved == archive or resolved in archive.parents:
+                    continue  # the archive, or a directory holding it
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
             from forcingkit_serve.jobs import registry
 
             registry.forget()
