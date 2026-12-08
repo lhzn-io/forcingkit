@@ -125,6 +125,22 @@ def necofs_product(url: str) -> str:
     return "NECOFS file"
 
 
+NECOFS_ARCHIVE_ROOT = (
+    "http://www.smast.umassd.edu:8080/thredds/dodsC/models/fvcom/NECOFS/Archive/"
+)
+
+
+def necofs_collection(url: str) -> Optional[str]:
+    """SMAST's own name for the THREDDS collection holding `url`, as its catalog lists it:
+    ``Seaplan_33_Hindcast_v1``, ``NECOFS_GOM`` or ``necofs_history`` under NECOFS/Archive, and
+    ``NECOFS_GOM7_FORECAST`` for the rolling forecast; None for a local file."""
+    if url == NECOFS_GOM7_URL:
+        return "NECOFS_GOM7_FORECAST"
+    if url.startswith(NECOFS_ARCHIVE_ROOT):
+        return url[len(NECOFS_ARCHIVE_ROOT) :].split("/", 1)[0]
+    return None
+
+
 def necofs_product_id(url: str) -> str:
     """A short, stable identifier of the NECOFS product a file URL belongs to, for provenance
     attributes and labels: ``necofs_gom7_forecast``, ``necofs_history``,
@@ -1381,15 +1397,19 @@ def _upstream_entry(
     started: str,
 ) -> dict[str, Any]:
     """One entry of a product's ``upstream`` attribute: the file, its product (``product_id``,
-    see `necofs_product_id`, and a longer ``product`` name), the vintage read (None when the file
-    is not archived, for the rolling forecast and local files), the records taken from it, and
-    ``retrieved_utc``: [first, last] time those records were fetched from the server (see
-    `_retrieved_utc`). An unarchived file is identified by its first record and a digest of its
-    fingerprint instead."""
+    see `necofs_product_id`, and a longer ``product`` name), SMAST's ``collection`` and ``file``
+    names (see `necofs_collection`), ``modified_utc``: when the server last wrote the file (see
+    `_modified_utc`), the vintage read (None when the file is not archived, for the rolling
+    forecast and local files), the records taken from it, and ``retrieved_utc``: [first, last]
+    time those records were fetched from the server (see `_retrieved_utc`). An unarchived file is
+    identified by its first record and a digest of its fingerprint instead."""
     entry: dict[str, Any] = {
         "url": url,
         "product_id": necofs_product_id(url),
         "product": necofs_product(url),
+        "collection": necofs_collection(url),
+        "file": str(url).rsplit("/", 1)[-1],
+        "modified_utc": _modified_utc(url, cache),
         "vintage": None if cache is None else cache.vintage,
         "records": [first.isoformat(), last.isoformat()],
         "retrieved_utc": _retrieved_utc(cache, started),
@@ -1399,6 +1419,43 @@ def _upstream_entry(
         entry["first_record"] = times[0].isoformat() if len(times) else None
         entry["fingerprint_digest"] = hashlib.sha256(text.encode()).hexdigest()[:8]
     return entry
+
+
+def _server_modified_utc(url: str, timeout: float = 10) -> Optional[str]:
+    """When the server last wrote the file at the OPeNDAP `url`, ISO 8601 UTC: the
+    ``Last-Modified`` header of the same file on THREDDS's HTTP file service, which is also the
+    ``modified`` date the THREDDS catalog lists. One HEAD request; None for a URL not served by
+    THREDDS or when the server gives no date."""
+    if "/thredds/dodsC/" not in url:
+        return None
+    import requests
+    from email.utils import parsedate_to_datetime
+
+    file_url = url.replace("/thredds/dodsC/", "/thredds/fileServer/", 1)
+    try:
+        resp = requests.head(
+            file_url,
+            headers={"User-Agent": USER_AGENT},
+            timeout=timeout,
+            allow_redirects=True,
+        )
+    except requests.RequestException:
+        return None
+    stamp = resp.headers.get("Last-Modified")
+    if resp.status_code != 200 or not stamp:
+        return None
+    try:
+        return utc_iso(parsedate_to_datetime(stamp))
+    except (TypeError, ValueError):
+        return None
+
+
+def _modified_utc(url: str, cache: Optional[SlabCache]) -> Optional[str]:
+    """`_server_modified_utc` for `url`; for an archived file read once per vintage and kept with
+    it (`SlabCache.server_modified_utc`), so a build from the archive names the file it holds."""
+    if cache is None:
+        return _server_modified_utc(url)
+    return cache.server_modified_utc(lambda: _server_modified_utc(url))
 
 
 def _retrieved_utc(cache: Optional[SlabCache], started: str) -> list[str]:

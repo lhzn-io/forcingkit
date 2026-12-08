@@ -275,6 +275,27 @@ class SlabCache:
                 max(self.retrieved[1], last),
             )
 
+    def server_modified_utc(self, read: Callable[[], Optional[str]]) -> Optional[str]:
+        """When the server last wrote this vintage's file, kept in the vintage's
+        ``fingerprint.json``. `read` asks the server, and is called only while no date is kept:
+        once per vintage, or again after a read that gave none. A file the server rewrites gets a
+        new fingerprint and so a new vintage, whose date is read afresh."""
+        stamp = self.file_dir / self.vintage / "fingerprint.json"
+        kept = json.loads(stamp.read_text()).get("server_modified_utc")
+        if kept:
+            return str(kept)
+        value = read()
+        if value:
+            try:
+                with _file_lock(self.file_dir):
+                    record = json.loads(stamp.read_text())
+                    record["server_modified_utc"] = value
+                    _write_json(stamp, record)
+            except OSError as exc:
+                # The date is still returned; it is read again next time.
+                logger.warning(f"NECOFS vintage date not kept in {stamp} ({exc})")
+        return value
+
     def retrieved_utc(self) -> Optional[list[str]]:
         """[first, last] time (ISO 8601 UTC) at which the records this object served were fetched
         from the server, over every time-varying request so far; None before any."""
@@ -320,12 +341,20 @@ def utc_iso(t: Optional[datetime] = None) -> str:
 
 def upstream_attrs(entries: list[dict[str, Any]]) -> dict[str, Any]:
     """A product's provenance attributes from its ``upstream`` entries: ``upstream`` (the entries,
-    JSON), ``upstream_products`` (the distinct ``product_id`` values in order of use) and
-    ``upstream_retrieved_utc`` ([first, last] time the records were fetched from the server,
-    over every entry; absent when no entry says)."""
+    JSON), ``upstream_products`` (the distinct ``product_id`` values in order of use),
+    ``upstream_collections`` (the distinct SMAST collection names in order of use; absent when no
+    entry has one), ``upstream_modified_utc`` ([first, last] time the server last wrote the files
+    read; absent when no entry says) and ``upstream_retrieved_utc`` ([first, last] time the
+    records were fetched from the server, over every entry; absent when no entry says)."""
     attrs: dict[str, Any] = {"upstream": json.dumps(entries)}
     products = [e["product_id"] for e in entries if e.get("product_id")]
     attrs["upstream_products"] = list(dict.fromkeys(products))
+    collections = [e["collection"] for e in entries if e.get("collection")]
+    if collections:
+        attrs["upstream_collections"] = list(dict.fromkeys(collections))
+    modified = [e["modified_utc"] for e in entries if e.get("modified_utc")]
+    if modified:
+        attrs["upstream_modified_utc"] = [min(modified), max(modified)]
     times = [t for e in entries for t in (e.get("retrieved_utc") or [])]
     if times:
         attrs["upstream_retrieved_utc"] = [min(times), max(times)]

@@ -212,19 +212,34 @@ with one entry per file read:
 .. code-block:: json
 
    [{"url": ".../necofs_history/NECOFS_GOM7_2025_08_30.nc", "product_id": "necofs_history",
-     "product": "GOM7 daily history", "vintage": "v20261207T140542Z-aae82416",
+     "product": "GOM7 daily history", "collection": "necofs_history",
+     "file": "NECOFS_GOM7_2025_08_30.nc", "modified_utc": "2025-08-30T14:17:10+00:00",
+     "vintage": "v20261207T140542Z-aae82416",
      "records": ["2025-08-29T16:00:00", "2025-08-29T20:00:00"],
      "retrieved_utc": ["2026-12-07T14:05:42+00:00", "2026-12-07T14:05:49+00:00"]}]
 
 ``product_id`` is one of ``necofs_history``, ``necofs_gom7_archive``, ``necofs_seaplan_hindcast``,
-``necofs_gom7_forecast`` and ``necofs_file``. ``retrieved_utc`` is the first and last time the
-entry's records were fetched from SMAST. The archive stamps each record and column when it is
+``necofs_gom7_forecast`` and ``necofs_file``: forcingkit's own ids. ``collection`` and ``file`` are
+SMAST's names, as its THREDDS catalog lists them: ``Seaplan_33_Hindcast_v1``, ``NECOFS_GOM`` and
+``necofs_history`` under ``NECOFS/Archive``, ``NECOFS_GOM7_FORECAST`` for the rolling forecast,
+none for a local file. ``modified_utc`` is when SMAST last wrote the file: the ``Last-Modified``
+header of THREDDS's HTTP file service, the same date the catalog lists as ``modified``. It is read
+with one HEAD request per archived vintage and kept in the vintage's ``fingerprint.json``, so a
+product built later from the archive names the file it holds; it is ``null`` when the server gives
+no date. A rewritten file is a new vintage and gets its own date. The date is not the model run's:
+``Seaplan_33_Hindcast_v1/necofs_2022/NECOFS_202208.nc`` was written on 2026-02-18, by a rerun
+whose ``history`` reads "model started at: 04/02/2026". ``retrieved_utc`` is the first and last
+time the entry's records were fetched from SMAST. The archive stamps each record and column when it is
 fetched, so a product built later from the archive names the original download, not its own
 build time. A file that is not archived (the rolling forecast, a local file) has ``"vintage": null``,
 is named by its ``first_record`` and a ``fingerprint_digest`` instead, and has ``retrieved_utc``
-spanning its read. Two summary attributes sit beside ``upstream``: ``upstream_products``, the
-distinct ``product_id`` values in order of use, and ``upstream_retrieved_utc``, the [first, last]
-retrieval time over all entries. Stores built before the archive existed have none of the three.
+spanning its read. Summary attributes sit beside ``upstream``: ``upstream_products``, the
+distinct ``product_id`` values in order of use; ``upstream_collections``, the distinct SMAST
+collection names in order of use; ``upstream_modified_utc``, the [first, last] time SMAST wrote the
+files read; and ``upstream_retrieved_utc``, the [first, last] retrieval time over all entries.
+Stores built before the archive existed have none of them, and stores built before the file
+names and dates were recorded lack ``collection``, ``file``, ``modified_utc`` and their two
+summaries.
 
 At most ``FORCINGKIT_DAP_MAX_CONCURRENT`` data requests (default 4) go to SMAST at once from one
 process, over all builds the job queue runs together.

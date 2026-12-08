@@ -135,6 +135,23 @@ def _whole_domain(ds: xr.Dataset, start: str, hours: int, pad_cells: int = 1):
     return h_grid, out
 
 
+MODIFIED = "2025-12-10T17:43:23+00:00"
+
+
+@pytest.fixture(autouse=True)
+def server_dates(monkeypatch):
+    """No test asks SMAST for a file date: every file was last written at MODIFIED. Returns the
+    URLs asked about, in order."""
+    asked: list[str] = []
+
+    def modified(url, timeout=10):
+        asked.append(url)
+        return MODIFIED
+
+    monkeypatch.setattr(necofs, "_server_modified_utc", modified)
+    return asked
+
+
 @pytest.fixture
 def served(monkeypatch, tmp_path):
     """The file served under ARCHIVE_URL, the slab cache on in `tmp_path`; returns the file and
@@ -388,6 +405,9 @@ def test_a_parent_store_names_the_vintage_it_read(served, tmp_path):
             "url": ARCHIVE_URL,
             "product_id": "necofs_gom7_archive",
             "product": "GOM7 monthly archive (NECOFS_GOM)",
+            "collection": "NECOFS_GOM",
+            "file": ARCHIVE_URL.rsplit("/", 1)[-1],
+            "modified_utc": MODIFIED,
             "vintage": current,
             "records": ["2025-07-01T22:00:00", "2025-07-02T01:00:00"],
             "retrieved_utc": retrieved,
@@ -396,6 +416,8 @@ def test_a_parent_store_names_the_vintage_it_read(served, tmp_path):
     first, last = (pd.Timestamp(t) for t in retrieved)
     assert first.tzname() == "UTC" and first <= last <= pd.Timestamp.now(tz="UTC")
     assert list(attrs["upstream_products"]) == ["necofs_gom7_archive"]
+    assert list(attrs["upstream_collections"]) == ["NECOFS_GOM"]
+    assert list(attrs["upstream_modified_utc"]) == [MODIFIED, MODIFIED]
     assert list(attrs["upstream_retrieved_utc"]) == retrieved
 
 
@@ -447,6 +469,74 @@ def test_an_unarchived_file_is_cited_by_its_fingerprint():
     assert len(entry["fingerprint_digest"]) == 8
     assert entry["retrieved_utc"][0] == started
     assert entry["retrieved_utc"][1] >= started
+
+
+def test_an_archived_file_date_is_read_once_per_vintage(served, server_dates):
+    ds, _ = served
+    decoded = xr.decode_cf(ds)
+    times = pd.DatetimeIndex(decoded.time.values)
+    wanted = pd.date_range("2025-07-01T22:00", periods=2, freq="1h")
+    for _ in range(3):
+        out = necofs._subset_volume(decoded, times, BBOX, wanted, ARCHIVE_URL)
+        (entry,) = json.loads(out.attrs["upstream"])
+        assert entry["modified_utc"] == MODIFIED
+    assert server_dates == [ARCHIVE_URL]
+
+
+def test_an_unread_file_date_is_asked_again(served, monkeypatch):
+    ds, _ = served
+    decoded = xr.decode_cf(ds)
+    times = pd.DatetimeIndex(decoded.time.values)
+    wanted = pd.date_range("2025-07-01T22:00", periods=2, freq="1h")
+    answers = iter([None, MODIFIED])
+    monkeypatch.setattr(
+        necofs, "_server_modified_utc", lambda url, timeout=10: next(answers)
+    )
+    first = necofs._subset_volume(decoded, times, BBOX, wanted, ARCHIVE_URL)
+    assert json.loads(first.attrs["upstream"])[0]["modified_utc"] is None
+    assert "upstream_modified_utc" not in first.attrs
+    second = necofs._subset_volume(decoded, times, BBOX, wanted, ARCHIVE_URL)
+    assert json.loads(second.attrs["upstream"])[0]["modified_utc"] == MODIFIED
+
+
+def test_server_modified_reads_the_file_service_header(monkeypatch):
+    import requests
+
+    seen = {}
+
+    class Resp:
+        status_code = 200
+        headers = {"Last-Modified": "Wed, 18 Feb 2026 21:39:47 GMT"}
+
+    def head(url, **kw):
+        seen["url"] = url
+        return Resp()
+
+    monkeypatch.undo()  # the autouse stub replaced the function under test
+    monkeypatch.setattr(requests, "head", head)
+    url = f"{necofs.NECOFS_HINDCAST_BASE}/necofs_2022/NECOFS_202208.nc"
+    assert necofs._server_modified_utc(url) == "2026-02-18T21:39:47+00:00"
+    assert "/thredds/fileServer/" in seen["url"] and "/dodsC/" not in seen["url"]
+    assert necofs._server_modified_utc("/data/local.nc") is None
+
+    Resp.headers = {}
+    assert necofs._server_modified_utc(url) is None
+
+    def down(url, **kw):
+        raise requests.ConnectionError("no route")
+
+    monkeypatch.setattr(requests, "head", down)
+    assert necofs._server_modified_utc(url) is None
+
+
+def test_collections():
+    hind = f"{necofs.NECOFS_HINDCAST_BASE}/necofs_2022/NECOFS_202208.nc"
+    hist = f"{necofs.NECOFS_HISTORY_BASE}/NECOFS_GOM7_2025_08_28.nc"
+    assert necofs.necofs_collection(hind) == "Seaplan_33_Hindcast_v1"
+    assert necofs.necofs_collection(hist) == "necofs_history"
+    assert necofs.necofs_collection(ARCHIVE_URL) == "NECOFS_GOM"
+    assert necofs.necofs_collection(necofs.NECOFS_GOM7_URL) == "NECOFS_GOM7_FORECAST"
+    assert necofs.necofs_collection("/data/local.nc") is None
 
 
 def test_product_ids():
