@@ -148,6 +148,15 @@ atmosphere regridder accepts. Records run from one hour before the run start to 
 end; a missing message or hour raises, and the store is published only when complete. Building
 one hour takes about 6.5 s on a warm connection, so a 168 h window takes about 19 minutes.
 
+The service builds a store from earlier HRRR stores where it can (``forcingkit.store_reuse``, as
+for NECOFS parent stores in :doc:`necofs`): a record that stores with the same ``resolution_deg``
+and coinciding grid points cover on the whole grid is copied, and only the other records are read
+from NOAA, with the hour after the last record of each run for its precipitation rate. The grid
+runs every ``resolution_deg`` from the box's corner minus ``margin_deg``, so boxes snapped to a
+multiple of the resolution share points. The regridder triangulates the native points near the
+box, so a copied value can differ from a new build's by float32 rounding where two triangulations
+split a cell differently.
+
 *Strengths.* Resolves the land-sea contrast, sea breezes and frontal timing at the scale of
 coastal domains from about 15 to 85 km across. Hourly radiation and precipitation. No credentials.
 

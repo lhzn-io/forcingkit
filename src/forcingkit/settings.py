@@ -93,6 +93,14 @@ def necofs_archive() -> bool:
     return value not in ("0", "false", "no", "off")
 
 
+def reuse_stores() -> bool:
+    """Whether a parent-ocean, atmosphere or waves store is built from the stores already on
+    disk, reading upstream only the hours they lack (`store_reuse`; FORCINGKIT_REUSE_STORES,
+    default on; 0, false, no or off turns it off)."""
+    value = (env("FORCINGKIT_REUSE_STORES", "1") or "1").strip().lower()
+    return value not in ("0", "false", "no", "off")
+
+
 def job_workers(default: int = 2) -> int:
     """Store builds the job queue runs at once (FORCINGKIT_JOB_WORKERS)."""
     return int(env("FORCINGKIT_JOB_WORKERS", str(default)) or default)

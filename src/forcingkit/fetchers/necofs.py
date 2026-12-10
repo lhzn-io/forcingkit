@@ -511,6 +511,20 @@ def _parent_static(lon_axis, lat_axis, z_centres, z_faces, h_grid, attrs) -> xr.
     return ds
 
 
+PARENT_SPACING_DEG = 0.002
+
+
+def parent_axes(bbox, pad_cells: int) -> tuple[np.ndarray, np.ndarray]:
+    """(lon, lat) of the parent grid for `bbox` plus `pad_cells` cells on every side: every
+    PARENT_SPACING_DEG from the box's corner minus the pad. Boxes whose corners differ by whole
+    cells share grid points, which lets a store be built from others (`store_reuse`)."""
+    d = PARENT_SPACING_DEG
+    pad = pad_cells * d
+    lon_axis = np.arange(bbox[0] - pad, bbox[2] + pad + d / 2, d)
+    lat_axis = np.arange(bbox[1] - pad, bbox[3] + pad + d / 2, d)
+    return lon_axis, lat_axis
+
+
 def iter_parent(
     start_date: str,
     duration_hours: int,
@@ -552,10 +566,7 @@ def iter_parent(
     if target_dt.tzinfo is not None:
         target_dt = target_dt.tz_convert("UTC").tz_localize(None)
 
-    d_spacing = 0.002
-    pad = pad_cells * d_spacing
-    lon_axis = np.arange(min_lon - pad, max_lon + pad + d_spacing / 2, d_spacing)
-    lat_axis = np.arange(min_lat - pad, max_lat + pad + d_spacing / 2, d_spacing)
+    lon_axis, lat_axis = parent_axes(bbox, pad_cells)
     lon_grid, lat_grid = np.meshgrid(lon_axis, lat_axis)
     target_pts = np.column_stack((lon_grid.ravel(), lat_grid.ravel()))
     shape = lon_grid.shape

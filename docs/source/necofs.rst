@@ -244,6 +244,46 @@ summaries.
 At most ``FORCINGKIT_DAP_MAX_CONCURRENT`` data requests (default 4) go to SMAST at once from one
 process, over all builds the job queue runs together.
 
+Stores built from other stores
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A store's id hashes the exact request, so a window or box that differs from every earlier request
+used to be built from SMAST in full. The service now builds each store hour by hour from two
+sources (``forcingkit.store_reuse``): an hour that finished NECOFS stores in the cache cover on the
+whole request grid is copied from them, and only the remaining hours are read upstream, in runs of
+consecutive hours. A request inside one store's box and window reads nothing upstream, neither
+SMAST nor the upstream archive; a request that overlaps a store by half reads the other half. Each
+store built this way is a source for later requests, and every caller still receives exactly the
+bounds it asked for, under the id its request hashes to.
+
+A store is a source when the NECOFS donor wrote it under ``z-v3`` with ``w``, with the same
+``vertical_spacing_m`` and ``z_bands``, and when its grid points coincide with the request's
+(within 1e-6 degree). ``include_tides``, ``tidal_model`` and ``sponge_cells`` do not change the
+records and are not compared; ``pad_cells`` shifts the grid by whole cells and is not compared
+either. The parent grid runs every 0.002 degree from the box's corner minus the pad, so boxes
+whose corners differ by whole cells share points: callers that snap boxes to a multiple of 0.002
+degree (0.05 degree, for example) get reuse, and other boxes are built from SMAST as before.
+
+Records are interpolated point by point from the mesh, so a grid point holds the same values in
+any box that contains it, to float32 rounding. z levels are counted from the surface, and only
+their number depends on the deepest point in the box: a store's levels are computed from its own
+``h``, levels a source lacks lie below the sea floor in that source's box (NaN), and levels it has
+beyond the store's are dropped. Several stores can cover one hour together (two adjacent boxes);
+an hour that stores cover only in part is read upstream in full, since an upstream read costs
+about the same for part of a box. An hour within 72 hours of a source's build may have come from
+that day's rolling forecast and is reused only on the same UTC day; older hours came from the
+archive products and are always reused.
+
+A store built this way records ``derived_from`` (JSON: id, version and hours copied for each
+source), ``upstream_hours`` and ``copied_hours``; its ``upstream`` attribute lists the files read
+for it and the files its sources cite. Its STAC Item adds ``forcingkit:derived_from`` (source ids)
+and ``forcingkit:upstream_hours``, and the synchronous route reports ``"status": "derived"`` when
+no hour was read upstream. ``cache_bust`` never reads another store. A source that cannot be read
+as indexed (removed or rewritten during the build) abandons the derived build for a full one; an
+upstream failure is an error, as in a full build. ``FORCINGKIT_REUSE_STORES=0`` turns the layer
+off. The same layer serves HRRR atmosphere (:doc:`atmospheric_forcing`) and NWPS waves
+(:doc:`waves`), each with its own rule for which stored hours equal a new read.
+
 Output: the ``z-v3`` parent store
 ---------------------------------
 
@@ -577,6 +617,14 @@ tag, and the passing of donor options through the dispatcher.
 .. code-block:: bash
 
    uv run pytest tests/unit/test_necofs_parent.py -v
+
+``tests/unit/test_store_reuse.py`` covers stores built from other stores, against a fake donor
+that records what it is asked for: a contained request reading nothing upstream, overlaps in time,
+a smaller box running past a store's end, and a gap between stores reading only the missing hours,
+two adjacent boxes with different z counts covering a request together, each equal to a build
+from upstream alone; a box containing a store's box or crossing its edges read in full; stores
+that differ in grid, spacing or bands, unfinished stores and stores without ``w`` refused; ``cache_bust``, the switch and the forecast rule; a failing source falling
+back to a full build and an upstream failure raising. The same file covers HRRR and NWPS stores.
 
 ``tests/unit/test_necofs_volume.py`` covers the full-depth subset on a synthetic FVCOM file:
 every value lands on its own element, node, layer and hour; neighbours are mutual, and the

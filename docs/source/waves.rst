@@ -57,6 +57,16 @@ newest cycle the window may use. A window in the past therefore always maps to t
 and a forecast window asked for again after a newer cycle has posted becomes a new store instead
 of a stale one.
 
+*Stores built from stores.* The service builds a store from earlier NWPS stores of the same office
+and grid where it can (``forcingkit.store_reuse``, as for NECOFS parent stores in :doc:`necofs`).
+A stored record is copied only when it comes from the cycle a new read would use for that hour
+(the newest 00 or 12 UTC cycle at or before it, capped at the window's newest cycle), so an hour
+that a newer cycle now covers is read again. The crop's grid points come from the stores, which
+must hold every grid point within the crop's bounds. The wet mask is the union of the sources'
+masks and the cycles read, so it can mark a cell wet that a new build would not. A crop keeps grid
+points up to one millionth of a cell beyond its one-cell margin, so a box edge on a grid point
+gives the same crop from a file as from stores.
+
 Store layout
 ------------
 

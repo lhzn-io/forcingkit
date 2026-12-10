@@ -6,6 +6,7 @@ needs no STAC dependency; a catalogue over the cache can later list the same Ite
 """
 
 import importlib
+import json
 import os
 from typing import Any, Dict, Optional
 
@@ -59,6 +60,19 @@ def _w_source(ds: xr.Dataset) -> Optional[str]:
     return found if isinstance(found, str) else None
 
 
+def _derived_from(ds: xr.Dataset) -> Optional[list[str]]:
+    """Ids of the stores a store was built from (`store_reuse`), or None for a store read
+    entirely upstream."""
+    value = ds.attrs.get("derived_from")
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        entries = json.loads(value)
+    except ValueError:
+        return None
+    return [str(e["id"]) for e in entries if isinstance(e, dict) and "id" in e]
+
+
 def store_item(
     zarr_id: str,
     zarr_path: str,
@@ -93,6 +107,12 @@ def store_item(
         w_source = _w_source(ds)
         if w_source is not None:
             properties["forcingkit:w_source"] = w_source
+        derived = _derived_from(ds)
+        if derived is not None:
+            properties["forcingkit:derived_from"] = derived
+            properties["forcingkit:upstream_hours"] = int(
+                ds.attrs.get("upstream_hours", 0)
+            )
     w, s, e, n = bbox if bbox is not None else (None, None, None, None)
     return {
         "type": "Feature",

@@ -222,15 +222,29 @@ class Crop:
     lon_axis: np.ndarray
 
 
+# A grid point this close to a crop's one-cell margin, as a share of a cell, is inside it.
+CROP_TOLERANCE = 1e-6
+
+
+def crop_bounds(lo: float, hi: float, step: float) -> tuple[float, float]:
+    """The closed interval a crop keeps along one axis: `lo` to `hi` with one cell to spare on
+    each side, widened by CROP_TOLERANCE of a cell, so a box edge snapped to the grid gives the
+    same crop whatever rounding the grid's coordinates carry."""
+    margin = step * (1.0 + CROP_TOLERANCE)
+    return lo - margin, hi + margin
+
+
 def crop_for(lat: np.ndarray, lon: np.ndarray, bbox) -> Crop:
     """Index ranges of a regular grid covering `bbox` (min_lon, min_lat, max_lon, max_lat) with
-    one cell to spare on every side. `lon` must already be in -180..180."""
+    one cell to spare on every side (`crop_bounds`). `lon` must already be in -180..180."""
     lat, lon = np.asarray(lat, dtype=float), np.asarray(lon, dtype=float)
     if np.any(np.diff(lon) <= 0) or np.any(np.diff(lat) <= 0):
         raise ValueError("NWPS grid axes are not ascending in -180..180")
     dx, dy = float(lon[1] - lon[0]), float(lat[1] - lat[0])
-    ix = np.flatnonzero((lon >= bbox[0] - dx) & (lon <= bbox[2] + dx))
-    iy = np.flatnonzero((lat >= bbox[1] - dy) & (lat <= bbox[3] + dy))
+    x0, x1 = crop_bounds(bbox[0], bbox[2], dx)
+    y0, y1 = crop_bounds(bbox[1], bbox[3], dy)
+    ix = np.flatnonzero((lon >= x0) & (lon <= x1))
+    iy = np.flatnonzero((lat >= y0) & (lat <= y1))
     if ix.size == 0 or iy.size == 0:
         raise ValueError(
             f"bbox {list(bbox)} lies outside the NWPS grid "
@@ -414,8 +428,38 @@ def iter_waves(
     start - 1 h to start + hours + 1 h. Every cycle is read before the first yield, so a window
     out of reach fails before a store is begun. `latest_cycle` caps the cycles used (the cache key
     holds it); `loader` replaces the archive and NOMADS reads, for tests."""
-    wfo, grid = check_wfo_grid(wfo, grid)
     times = record_times(start_time, hours)
+    yield from iter_wave_records(
+        times,
+        bbox,
+        wfo=wfo,
+        grid=grid,
+        latest_cycle=latest_cycle,
+        loader=loader,
+        start_time=start_time,
+    )
+
+
+def expected_cycle(t: pd.Timestamp, latest: pd.Timestamp) -> pd.Timestamp:
+    """The cycle `plan_records` tries first for hour `t`: the newest at or before `t`, capped at
+    `latest`. A stored record from this cycle is the record a new read would give."""
+    return min(floor_cycle(t), pd.Timestamp(latest))
+
+
+def iter_wave_records(
+    times: pd.DatetimeIndex,
+    bbox: list[float],
+    wfo: str = "okx",
+    grid: str = "CG1",
+    latest_cycle: Optional[pd.Timestamp] = None,
+    loader: Optional[Callable[[pd.Timestamp], Optional[CycleFields]]] = None,
+    start_time=None,
+) -> Iterator[tuple]:
+    """`iter_waves` for any hourly `times`: a store built from others (`store_reuse`) reads its
+    missing runs this way. `start_time` is recorded in the static attributes (default the first
+    time)."""
+    wfo, grid = check_wfo_grid(wfo, grid)
+    times = pd.DatetimeIndex(times)
     latest = (
         newest_cycle(times[-1]) if latest_cycle is None else pd.Timestamp(latest_cycle)
     )
@@ -481,7 +525,9 @@ def iter_waves(
             else float("nan"),
             "grid_note": "the NWPS grid cropped to the bbox plus one cell; not regridded",
             "requested_bbox": list(bbox),
-            "start_time": naive_utc(start_time).strftime("%Y-%m-%dT%H:%M:%S"),
+            "start_time": naive_utc(
+                times[0] if start_time is None else start_time
+            ).strftime("%Y-%m-%dT%H:%M:%S"),
             "first_cycle": used[0].strftime("%Y-%m-%dT%HZ"),
             "last_cycle": used[-1].strftime("%Y-%m-%dT%HZ"),
             "record_cycles": [cf.cycle.strftime("%Y-%m-%dT%HZ") for _, cf, _ in plan],

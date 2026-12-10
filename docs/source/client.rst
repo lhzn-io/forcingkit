@@ -69,6 +69,13 @@ The client opens the store named in the Item over HTTP through a local cache
 read are transferred, each once; a store the service rebuilds under the same id (after
 ``cache_bust``) has a new version and is fetched afresh.
 
+The service builds a store partly or wholly from earlier stores when their grid points and hours
+cover it (:doc:`necofs`, "Stores built from other stores"); the values equal a build from
+upstream to float32 rounding. The Item then lists the source stores and the hours read upstream,
+and the client sets them as the ``forcingkit_derived_from`` (comma-separated ids) and
+``forcingkit_upstream_hours`` attributes. Boxes snapped to 0.05 degree let the service reuse
+more.
+
 The result as a STAC Item
 -------------------------
 

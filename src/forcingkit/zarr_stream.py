@@ -110,6 +110,16 @@ class StreamingZarrWriter:
             )
         self.times.append(t)
 
+    def update_static(self, name: str, values: np.ndarray) -> None:
+        """Overwrite the static variable `name` in the partial store, after the first record (a
+        store built from others knows its NWPS wet mask only at the end)."""
+        if not self.times:
+            raise RuntimeError("update_static before the first record")
+        array = zarr.open_array(
+            os.path.join(self.partial_path, name), mode="r+", zarr_format=2
+        )
+        array[...] = values
+
     def close(self) -> str:
         """Verify, mark complete, consolidate and publish. Raises (and removes the partial store)
         if the record count or the hourly spacing is wrong."""
