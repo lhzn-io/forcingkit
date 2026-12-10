@@ -289,6 +289,23 @@ def dispatch_obc_request(
         # when complete; a failure there is an error, never a shorter store.
         if hasattr(candidate_module, "iter_parent"):
             try:
+                # NECOFS stores beside this one may hold some or all of its hours; only the
+                # hours they lack are read upstream (store_reuse).
+                if not cache_bust and candidate_module.__name__ == _NECOFS:
+                    from forcingkit import store_reuse
+
+                    built = store_reuse.build_ocean(
+                        zarr_path,
+                        start_date,
+                        duration_hours,
+                        bbox,
+                        pad_cells=pad_cells,
+                        vertical_spacing_m=vertical_spacing_m,
+                        z_bands=z_bands,
+                        sponge_cells=sponge_cells,
+                    )
+                    if built is not None:
+                        return built
                 return _stream_parent(
                     candidate_module,
                     zarr_path,
@@ -396,6 +413,7 @@ def dispatch_obc_request(
 
 
 _FULL_PRECISION_COORDS = ("lat", "lon", "z", "z_face")
+_NECOFS = "forcingkit.fetchers.necofs"
 
 
 def _resample_hourly(ds: "xr.Dataset") -> "xr.Dataset":
@@ -464,6 +482,14 @@ def dispatch_atmosphere_request(
     ):
         logger.info(f"Cache hit for atmosphere: {zarr_path}")
         return zarr_path
+    if not cache_bust:
+        from forcingkit import store_reuse
+
+        built = store_reuse.build_atmosphere(
+            zarr_path, bbox, start_time, hours, resolution_deg, margin_deg
+        )
+        if built is not None:
+            return built
 
     writer = None
     try:
@@ -541,6 +567,14 @@ def dispatch_waves_request(
     if not cache_bust and store_is_complete(zarr_path, (nwps.NWPS_SCHEMA,)):
         logger.info(f"Cache hit for waves: {zarr_path}")
         return zarr_path
+    if not cache_bust:
+        from forcingkit import store_reuse
+
+        built = store_reuse.build_waves(
+            zarr_path, bbox, start_time, hours, wfo, grid, latest_cycle
+        )
+        if built is not None:
+            return built
 
     writer = None
     try:

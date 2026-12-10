@@ -303,6 +303,15 @@ class _Base:
         # "none"); a service older than the property, and other kinds of store, leave it out.
         if props.get("forcingkit:w_source"):
             ds.attrs["forcingkit_w_source"] = props["forcingkit:w_source"]
+        # A store the service built from earlier stores lists them, and the hours it read
+        # upstream; a service older than the properties leaves them out.
+        if props.get("forcingkit:derived_from"):
+            ds.attrs["forcingkit_derived_from"] = ",".join(
+                props["forcingkit:derived_from"]
+            )
+            ds.attrs["forcingkit_upstream_hours"] = int(
+                props.get("forcingkit:upstream_hours", 0)
+            )
         return ds
 
 

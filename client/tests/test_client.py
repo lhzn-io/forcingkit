@@ -24,11 +24,13 @@ def _item(
     schema: str = "z-v3",
     w_source: str | None = None,
     donor: str = "necofs",
+    extra: dict | None = None,
 ) -> dict:
     props = {
         "forcingkit:schema": schema,
         "forcingkit:donor": donor,
         "forcingkit:store_version": "1",
+        **(extra or {}),
     }
     if w_source is not None:
         props["forcingkit:w_source"] = w_source
@@ -53,9 +55,10 @@ class FakeService:
         schema: str = "z-v3",
         w_source: str | None = None,
         donor: str = "necofs",
+        extra: dict | None = None,
     ):
         self.base, self.final, self.schema = base, final, schema
-        self.w_source, self.donor = w_source, donor
+        self.w_source, self.donor, self.extra = w_source, donor, extra
         self.posts: list[dict] = []
         self.polls = 0
 
@@ -67,7 +70,11 @@ class FakeService:
             "error": "All OBC donors failed" if status == "failed" else None,
             "status_url": f"http://elsewhere:9598/api/v1/jobs/{STORE_ID}",
             "result": _item(
-                self.base, schema=self.schema, w_source=self.w_source, donor=self.donor
+                self.base,
+                schema=self.schema,
+                w_source=self.w_source,
+                donor=self.donor,
+                extra=self.extra,
             )
             if status == "succeeded"
             else None,
@@ -254,6 +261,24 @@ def test_trajectory_names_where_w_comes_from(store_server, tmp_path, w_source):
         np.array([-70.85]), np.array([41.35]), T0 + pd.to_timedelta([1.5], unit="h")
     )
     assert ds.attrs["forcingkit_ocean_w_source"] == w_source
+
+
+def test_ocean_names_the_stores_it_was_built_from(store_server, tmp_path):
+    root, base, _ = store_server
+    _publish(root, z_v3_store())
+    extra = {
+        "forcingkit:derived_from": ["obc_aaaaaaaaaaaa", "obc_bbbbbbbbbbbb"],
+        "forcingkit:upstream_hours": 3,
+    }
+    fk = _client(base, FakeService(base, extra=extra), tmp_path)
+    ocean = fk.ocean(BBOX, "2026-06-01T00:00:00Z", 6)
+    assert ocean.attrs["forcingkit_derived_from"] == "obc_aaaaaaaaaaaa,obc_bbbbbbbbbbbb"
+    assert ocean.attrs["forcingkit_upstream_hours"] == 3
+    # A store read wholly upstream, or a service older than the properties: no attributes.
+    plain = _client(base, FakeService(base), tmp_path).ocean(
+        BBOX, "2026-06-01T00:00:00Z", 6
+    )
+    assert "forcingkit_derived_from" not in plain.attrs
 
 
 def _waves_store() -> xr.Dataset:

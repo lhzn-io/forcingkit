@@ -1,5 +1,6 @@
 """The job queue (/api/v1/jobs), STAC Item results and stores served over HTTP (/api/v1/stores)."""
 
+import json
 import threading
 import time
 
@@ -612,3 +613,50 @@ def test_dispatch_volume_publishes_nothing_when_the_read_fails(tmp_path, monkeyp
             [-70.9, 41.3, -70.7, 41.5], "2026-06-01T00:00:00", 3, str(path)
         )
     assert not path.exists() and not (tmp_path / "vol_fail.zarr.partial").exists()
+
+
+DERIVED = {
+    "derived_from": json.dumps(
+        [{"id": "obc_aaaaaaaaaaaa", "version": "1", "hours": 6}]
+    ),
+    "upstream_hours": 0,
+    "copied_hours": 6,
+}
+
+
+def test_stac_item_names_the_stores_a_store_was_built_from(tmp_path):
+    from forcingkit_serve.stac import store_item
+
+    path = str(tmp_path / "obc_0123456789ab.zarr")
+    _write_store(path, attrs=DERIVED)
+    props = store_item("obc_0123456789ab", path, "http://svc", "ocean", "necofs")[
+        "properties"
+    ]
+    assert props["forcingkit:derived_from"] == ["obc_aaaaaaaaaaaa"]
+    assert props["forcingkit:upstream_hours"] == 0
+    plain = str(tmp_path / "obc_0123456789ac.zarr")
+    _write_store(plain)
+    props = store_item("obc_0123456789ac", plain, "http://svc", "ocean", "necofs")[
+        "properties"
+    ]
+    assert "forcingkit:derived_from" not in props
+    assert "forcingkit:upstream_hours" not in props
+
+
+def test_obc_route_says_when_nothing_was_read_upstream(client, monkeypatch):
+    def fake_dispatch(**kwargs):
+        _write_store(kwargs["zarr_path"], attrs=DERIVED)
+        return kwargs["zarr_path"]
+
+    monkeypatch.setattr(dispatcher, "dispatch_obc_request", fake_dispatch)
+    body = client.post("/api/v1/obc", json=OBC).json()
+    assert body["status"] == "derived"
+
+    # Built again with hours read upstream: an ordinary build.
+    def partly_upstream(**kwargs):
+        _write_store(kwargs["zarr_path"], attrs={**DERIVED, "upstream_hours": 2})
+        return kwargs["zarr_path"]
+
+    monkeypatch.setattr(dispatcher, "dispatch_obc_request", partly_upstream)
+    body = client.post("/api/v1/obc", json={**OBC, "cache_bust": True}).json()
+    assert body["status"] == "success"

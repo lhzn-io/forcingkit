@@ -474,6 +474,17 @@ def _obc_store(request: OBCRequest) -> tuple[str, str, str]:
     return zarr_id, os.path.join(settings.cache_dir(), f"{zarr_id}.zarr"), donor_id
 
 
+def _read_nothing_upstream(zarr_path: str) -> bool:
+    """True for a store built wholly from other stores (`store_reuse`)."""
+    import zarr
+
+    try:
+        attrs = zarr.open_group(zarr_path, mode="r", zarr_format=2).attrs
+        return bool(attrs.get("derived_from")) and attrs.get("upstream_hours") == 0
+    except Exception:
+        return False
+
+
 def _build_obc(request: OBCRequest) -> Dict[str, Any]:
     """Build (or find cached) the parent store for `request`; raises on failure. Shared by the
     synchronous route and the job queue."""
@@ -502,7 +513,7 @@ def _build_obc(request: OBCRequest) -> Dict[str, Any]:
             donor=request.donor,
             z_bands=request.z_bands,
         )
-        status = "success"
+        status = "derived" if _read_nothing_upstream(zarr_path) else "success"
     return {
         "status": status,
         "zarr_id": zarr_id,

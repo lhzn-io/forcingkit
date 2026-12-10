@@ -18,7 +18,7 @@ import logging
 import os
 import tempfile
 import warnings
-from typing import Iterator
+from typing import Iterator, Optional
 
 import numpy as np
 import pandas as pd
@@ -183,8 +183,33 @@ def iter_atmosphere(
     t0 = pd.Timestamp(start_time)
     if t0.tzinfo is not None:
         t0 = t0.tz_convert("UTC").tz_localize(None)
+    yield from iter_atmosphere_records(
+        t0 - pd.Timedelta(hours=1),
+        t0 + pd.Timedelta(hours=hours + 1),
+        bbox,
+        resolution_deg=resolution_deg,
+        margin_deg=margin_deg,
+        max_workers=max_workers,
+        start_time=t0,
+    )
+
+
+def iter_atmosphere_records(
+    first_record: pd.Timestamp,
+    last_record: pd.Timestamp,
+    bbox: list[float],
+    resolution_deg: float = 0.03,
+    margin_deg: float = 0.25,
+    max_workers: int = 6,
+    start_time: Optional[pd.Timestamp] = None,
+) -> Iterator[tuple]:
+    """Yield `("static", Dataset)`, then `("record", time, fields)` for every hour from
+    `first_record` to `last_record`, reading one hour more for the last record's `prate`. A store
+    built from others (`store_reuse`) reads its missing runs this way, one record or many.
+    `start_time` is recorded in the static attributes (default `first_record`)."""
+    t0 = pd.Timestamp(first_record if start_time is None else start_time)
     record_times = pd.date_range(
-        t0 - pd.Timedelta(hours=1), t0 + pd.Timedelta(hours=hours + 1), freq="1h"
+        pd.Timestamp(first_record), pd.Timestamp(last_record), freq="1h"
     )
     fetch_times = record_times.append(
         pd.DatetimeIndex([record_times[-1] + pd.Timedelta(hours=1)])
