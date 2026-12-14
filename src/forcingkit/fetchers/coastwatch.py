@@ -521,6 +521,13 @@ def _fetch_window(
             if resp is None
             else xr.open_dataset(io.BytesIO(resp.content), engine="scipy")[p.variable]
         )
+        if read is not None:
+            # ERDDAP snaps each end of a time range to the nearest step, so it can return a step outside [start, end]
+            # (MUR's daily 09:00 analysis: a window ending at 23:00 brings the next day's); keep only the steps inside,
+            # as the PO.DAAC path does.
+            t = read["time"].values
+            inside = np.flatnonzero((t >= _naive64(start)) & (t <= _naive64(end)))
+            read = read.isel(time=inside) if inside.size else None
     attrs = {
         "product": p.id,
         "dataset": p.dataset,
