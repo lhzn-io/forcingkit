@@ -76,7 +76,10 @@ Providers
      - `NOAA NESDIS CoastWatch <https://coastwatch.noaa.gov/>`__ ERDDAP servers: VIIRS
        chlorophyll-a and Kd490 (S-NPP, NOAA-20, NOAA-21), Sentinel-3 OLCI chlorophyll-a, and the
        gap-filled DINEOF products; MUR sea surface temperature from `NASA JPL
-       <https://podaac.jpl.nasa.gov/>`__ (PO.DAAC), served through CoastWatch
+       <https://podaac.jpl.nasa.gov/>`__, read from PO.DAAC through Earthdata Cloud OPeNDAP
+       (``sst_mur_podaac``, with an Earthdata Login token in ``EARTHDATA_TOKEN``; ``sst`` and
+       ``sst_mur`` are aliases) or from CoastWatch's ERDDAP (``sst_mur_coastwatch``, no token); the
+       builder ``mur(access="podaac" | "coastwatch")`` returns either record
      - Acknowledge NOAA NESDIS CoastWatch and the datasets named in the store's ``products``
        attribute. MUR: JPL MUR MEaSUREs Project (2015) and Chin et al. (2017). OLCI and DINEOF
        products require "Contains modified Copernicus Sentinel data [year]".
