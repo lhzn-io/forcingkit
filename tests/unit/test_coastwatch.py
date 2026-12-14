@@ -136,6 +136,34 @@ def test_fetch_normalizes_axes_and_trims_to_latest(erddap):
     assert "2026-10-06T18:00:00Z)]" in fake.urls[-1]
 
 
+def test_fetch_keeps_only_erddap_steps_inside_the_window(erddap):
+    """ERDDAP snaps a range's ends to the nearest step: a window ending at 23:00 gets the next day's 09:00 analysis
+    too. The fake serves every step it has, as a snapped range can."""
+    days = ["2026-12-08T09:00:00Z", "2026-12-09T09:00:00Z", "2026-12-10T09:00:00Z"]
+    erddap({"jplMURSST41": (days, np.arange(3 * 5 * 5, dtype=float).reshape(3, 5, 5))})
+    ds = coastwatch.fetch(
+        "sst_mur_coastwatch",
+        BBOX,
+        datetime(2026, 12, 9, 0, tzinfo=timezone.utc),
+        datetime(2026, 12, 9, 23, tzinfo=timezone.utc),
+    )
+    assert [str(t)[:13] for t in ds["time"].values] == ["2026-12-09T09"]
+    day = ds["sst"].isel(time=0)  # the 12-09 field (25 to 49), not 12-08's or 12-10's
+    assert (float(day.min()), float(day.max())) == (25.0, 49.0)
+
+
+def test_fetch_window_between_steps_is_empty(erddap):
+    days = ["2026-12-08T09:00:00Z", "2026-12-09T09:00:00Z", "2026-12-10T09:00:00Z"]
+    erddap({"jplMURSST41": (days, np.zeros((3, 5, 5)))})
+    ds = coastwatch.fetch(
+        "sst_mur_coastwatch",
+        BBOX,
+        datetime(2026, 12, 9, 10, tzinfo=timezone.utc),
+        datetime(2026, 12, 9, 20, tzinfo=timezone.utc),
+    )
+    assert ds.sizes["time"] == 0
+
+
 def test_fetch_missing_dataset_returns_empty(erddap):
     erddap({})
     ds = coastwatch.fetch(
@@ -296,9 +324,11 @@ def test_fetch_range_skips_a_failing_chunk(erddap, monkeypatch):
     assert (
         calls["n"] == 3
     )  # the window is clamped to the archive (Oct 1 to 3): three 1-day chunks, all tried
-    assert (
-        ds.sizes["time"] == 3
-    )  # the later chunks still delivered (the fake serves every pass to each)
+    # The later chunks still delivered their own days; the failed chunk's day stays missing (the fake serves every
+    # pass to each chunk, as a snapped ERDDAP range can, and each keeps only the steps inside its window).
+    assert [str(t)[:10] for t in ds["time"].values] == [
+        d[:10] for d in _three_days()[0][1:]
+    ]
 
 
 # PO.DAAC: MUR granules from CMR, read through Earthdata Cloud OPeNDAP (DAP4 as NetCDF-4).
