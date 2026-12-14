@@ -1,4 +1,4 @@
-"""Satellite surface fields from ERDDAP: query construction, axis normalization, the multi-sensor composite (most
+"""Satellite surface fields from ERDDAP and PO.DAAC: query construction, axis normalization, the multi-sensor composite (most
 recent valid pixel and its age), the coastal mask, and cache pruning. No network: a fake `requests.get` serves
 NetCDF-3 shaped like ERDDAP griddap responses."""
 
@@ -104,7 +104,7 @@ def test_griddap_url_orders_descending_latitude_and_altitude():
     )
     assert "[(0.0)][(41.03):(41.0)][(-73.0):(-72.97)]" in url
     mur = coastwatch.griddap_url(
-        coastwatch.PRODUCTS["sst_mur"],
+        coastwatch.PRODUCTS["sst_mur_coastwatch"],
         BBOX,
         datetime(2026, 10, 1),
         datetime(2026, 10, 2),
@@ -299,3 +299,251 @@ def test_fetch_range_skips_a_failing_chunk(erddap, monkeypatch):
     assert (
         ds.sizes["time"] == 3
     )  # the later chunks still delivered (the fake serves every pass to each)
+
+
+# PO.DAAC: MUR granules from CMR, read through Earthdata Cloud OPeNDAP (DAP4 as NetCDF-4).
+
+MUR_LAT = np.array([41.0, 41.01, 41.02, 41.03])
+MUR_LON = np.array([-73.0, -72.99, -72.98, -72.97])
+
+
+def dap4_nc(stamp: str, kelvin: np.ndarray) -> bytes:
+    """NetCDF-4 bytes like a Hyrax DAP4 subset of one MUR granule: analysed_sst (time, lat, lon) in kelvin."""
+    ds = xr.Dataset(
+        {
+            "analysed_sst": (
+                ("time", "lat", "lon"),
+                kelvin[None].astype(np.float64),
+                {"units": "kelvin", "long_name": "analysed sea surface temperature"},
+            )
+        },
+        coords={
+            "time": pd.DatetimeIndex([stamp]).tz_convert(None),
+            "lat": MUR_LAT,
+            "lon": MUR_LON,
+        },
+    )
+    buf = io.BytesIO()
+    ds.to_netcdf(buf, engine="h5netcdf")
+    return buf.getvalue()
+
+
+class FakePODAAC:
+    """CMR's granule search and the OPeNDAP subsets, for granules stamped at 09:00 UTC on the days given."""
+
+    def __init__(self, days: dict[str, np.ndarray]):
+        self.days = days  # YYYYMMDD -> kelvin (4, 4)
+        self.calls: list[tuple[str, dict]] = []
+
+    def __call__(self, url, headers=None, timeout=None):
+        self.calls.append((url, headers or {}))
+        if url.startswith(coastwatch.CMR):
+            from urllib.parse import parse_qs, urlparse
+
+            q = {k: v[0] for k, v in parse_qs(urlparse(url).query).items()}
+            names = sorted(
+                f"{d}090000-JPL-L4_GHRSST-SSTfnd-MUR-GLOB-v02.0-fv04.1"
+                for d in self.days
+            )
+            if q.get("sort_key") == "-start_date":
+                names = names[::-1]
+            names = names[: int(q.get("page_size", 2000))]
+            import json
+
+            body = json.dumps({"feed": {"entry": [{"title": n} for n in names]}})
+            resp = FakeResponse(200, text=body)
+            resp.json = lambda: json.loads(body)
+            return resp
+        day = url.split("/granules/")[1][:8]
+        return FakeResponse(
+            200,
+            content=dap4_nc(
+                f"{day[:4]}-{day[4:6]}-{day[6:]}T09:00:00Z", self.days[day]
+            ),
+        )
+
+
+@pytest.fixture
+def podaac(monkeypatch):
+    def install(days):
+        fake = FakePODAAC(days)
+        monkeypatch.setattr(coastwatch.requests, "get", fake)
+        monkeypatch.setenv("EARTHDATA_TOKEN", "test-token")
+        return fake
+
+    return install
+
+
+def test_opendap_url_selects_the_pixels_nearest_the_box_edges():
+    url = coastwatch.opendap_url(
+        coastwatch.PRODUCTS["sst_mur_podaac"], "G", [-77.5, 35.0, -63.0, 46.0]
+    )
+    assert url.startswith(
+        "https://opendap.earthdata.nasa.gov/collections/C1996881146-POCLOUD/granules/G.dap.nc4?dap4.ce="
+    )
+    from urllib.parse import unquote
+
+    ce = unquote(url.split("dap4.ce=")[1])
+    assert (
+        ce
+        == "/analysed_sst[0:1:0][12499:1:13599][10249:1:11699];/lat[12499:1:13599];/lon[10249:1:11699];/time"
+    )
+
+
+def test_mur_reads_the_podaac_granules_inside_the_window_in_celsius(podaac):
+    k = np.full((4, 4), 285.15)
+    k[0, 0] = np.nan  # land
+    fake = podaac({"20261207": k, "20261208": k + 1.0, "20261209": k + 2.0})
+    ds = coastwatch.fetch(
+        "sst_mur_podaac",
+        BBOX,
+        datetime(2026, 12, 7, 12, tzinfo=timezone.utc),
+        datetime(2026, 12, 10, tzinfo=timezone.utc),
+    )
+    assert ds["sst"].dims == ("time", "lat", "lon") and ds["sst"].dtype == np.float32
+    assert [str(t)[:13] for t in ds["time"].values] == [
+        "2026-12-08T09",
+        "2026-12-09T09",
+    ]  # 12-07 09:00 is before the window
+    assert np.isclose(float(ds["sst"].values[0, 1, 1]), 13.0) and np.isclose(
+        float(ds["sst"].values[1, 1, 1]), 14.0
+    )
+    assert np.isnan(ds["sst"].values[0, 0, 0])
+    assert ds.attrs["attribution"] == "NASA JPL MUR SST, via NASA PO.DAAC"
+    reads = [
+        (u, h) for u, h in fake.calls if "/granules/" in u and coastwatch.CMR not in u
+    ]
+    assert len(reads) == 2 and all(
+        h.get("Authorization") == "Bearer test-token" for _, h in reads
+    )
+    assert all(
+        "Authorization" not in h for u, h in fake.calls if u.startswith(coastwatch.CMR)
+    )  # CMR needs no login
+
+
+def test_mur_time_range_comes_from_cmr(podaac):
+    podaac({"20021201": np.zeros((4, 4)), "20261212": np.zeros((4, 4))})
+    assert coastwatch.latest_time("sst_mur_podaac") == pd.Timestamp(
+        "2026-12-12T09:00:00Z"
+    )
+    assert coastwatch.first_time("sst_mur_podaac") == pd.Timestamp(
+        "2002-12-01T09:00:00Z"
+    )
+
+
+def test_mur_composite_from_podaac(podaac):
+    k = np.full((4, 4), 280.0)
+    podaac({"20261208": k, "20261209": k + 0.5})
+    out = coastwatch.composite(
+        ["sst_mur_podaac"], BBOX, datetime(2026, 12, 10, 9, tzinfo=timezone.utc), days=2
+    )
+    assert np.allclose(out["value"].values, 280.5 - 273.15)
+    assert np.allclose(out["age_days"].values, 1.0)
+
+
+def test_mur_without_a_token_says_how_to_get_one(podaac, monkeypatch):
+    podaac({"20261208": np.zeros((4, 4))})
+    monkeypatch.delenv("EARTHDATA_TOKEN")
+    with pytest.raises(RuntimeError, match="EARTHDATA_TOKEN"):
+        coastwatch.fetch(
+            "sst_mur_podaac", BBOX, datetime(2026, 12, 8), datetime(2026, 12, 9)
+        )
+
+
+def test_a_granule_the_server_cannot_read_is_skipped_and_the_others_kept(
+    podaac, monkeypatch
+):
+    monkeypatch.setattr(coastwatch.time, "sleep", lambda s: None)
+    k = np.full((4, 4), 285.15)
+    fake = podaac({"20261210": k, "20261211": k + 1.0})
+    serve = fake.__call__
+
+    def broken_on_the_11th(url, headers=None, timeout=None):
+        if "/granules/20261211" in url:
+            return FakeResponse(500, text="Failed to inflate data chunk")
+        return serve(url, headers, timeout)
+
+    monkeypatch.setattr(coastwatch.requests, "get", broken_on_the_11th)
+    ds = coastwatch.fetch(
+        "sst_mur_podaac", BBOX, datetime(2026, 12, 10), datetime(2026, 12, 12)
+    )
+    assert [str(t)[:10] for t in ds["time"].values] == ["2026-12-10"]
+
+
+def test_when_every_granule_fails_the_error_is_raised(podaac, monkeypatch):
+    monkeypatch.setattr(coastwatch.time, "sleep", lambda s: None)
+    podaac({"20261211": np.zeros((4, 4))})
+    monkeypatch.setattr(
+        coastwatch.requests,
+        "get",
+        lambda url, headers=None, timeout=None: (
+            FakePODAAC({"20261211": np.zeros((4, 4))})(url, headers, timeout)
+            if url.startswith(coastwatch.CMR)
+            else FakeResponse(500, text="down")
+        ),
+    )
+    with pytest.raises(RuntimeError, match="PO.DAAC: giving up after 3 attempts"):
+        coastwatch.fetch(
+            "sst_mur_podaac", BBOX, datetime(2026, 12, 10), datetime(2026, 12, 12)
+        )
+
+
+# The MUR builder, ids and aliases.
+
+
+def test_mur_builder_gives_two_paths_to_one_analysis():
+    pod, cw = coastwatch.mur("podaac"), coastwatch.mur("coastwatch")
+    assert (
+        pod == coastwatch.PRODUCTS["sst_mur_podaac"]
+        and cw == coastwatch.PRODUCTS["sst_mur_coastwatch"]
+    )
+    assert (pod.access, cw.access) == ("podaac", "erddap")
+    same = (
+        "variable",
+        "name",
+        "units",
+        "sensor",
+        "resolution_m",
+        "descending_lat",
+        "altitude",
+        "note",
+    )
+    assert all(getattr(pod, f) == getattr(cw, f) for f in same)
+    with pytest.raises(ValueError, match="podaac"):
+        coastwatch.mur("ftp")
+
+
+def test_aliases_resolve_to_the_podaac_record():
+    target = coastwatch.PRODUCTS["sst_mur_podaac"]
+    assert (
+        coastwatch.product("sst") is target and coastwatch.product("sst_mur") is target
+    )
+    assert coastwatch.QUANTITIES["sst"] == ["sst_mur_podaac"]
+    assert all(p.id == pid for pid, p in coastwatch.PRODUCTS.items())
+    with pytest.raises(KeyError, match="aliases"):
+        coastwatch.product("sst_murr")
+    with pytest.raises(ValueError, match="needs an id"):
+        coastwatch.product(
+            coastwatch.Product("s", "d", "v", "n", "u", "x", 1.0, False, False, "a")
+        )
+
+
+def test_an_alias_shares_its_targets_cache_key():
+    when = datetime(2026, 10, 8, 12, 5)
+    a = coastwatch.cache_key(["sst"], BBOX, when, 7, 1)
+    assert a == coastwatch.cache_key(["sst_mur_podaac"], BBOX, when, 7, 1)
+    assert a == coastwatch.cache_key([coastwatch.mur()], BBOX, when, 7, 1)
+    assert a != coastwatch.cache_key([coastwatch.mur("coastwatch")], BBOX, when, 7, 1)
+
+
+def test_fetch_and_composite_take_a_record_and_report_its_id(podaac):
+    k = np.full((4, 4), 280.0)
+    podaac({"20261208": k, "20261209": k + 0.5})
+    ds = coastwatch.fetch(
+        coastwatch.mur(), BBOX, datetime(2026, 12, 8), datetime(2026, 12, 10)
+    )
+    assert ds.attrs["product"] == "sst_mur_podaac"
+    out = coastwatch.composite(
+        ["sst"], BBOX, datetime(2026, 12, 10, 9, tzinfo=timezone.utc), days=2
+    )
+    assert out.attrs["products"] == "sst_mur_podaac"
