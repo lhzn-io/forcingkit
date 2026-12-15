@@ -66,6 +66,25 @@ observations for validation.
 - **Precision**: Output arrays should default to `float32` (`<f4`) and use Little-Endian
   endianness for compatibility with `Zarr.jl` and `Oceananigans.jl`.
 
+## Upstream Servers
+
+The servers forcingkit reads (NOAA ERDDAP, THREDDS and NOMADS, NASA PO.DAAC, academic
+ERDDAPs) are shared public services, often run by small teams. Operators block
+clients that keep sending requests after errors, and some block whole cloud address ranges.
+
+- **Check every reply**: a 4xx (429 included) stops the request; do not retry it. Retry only
+  connection errors and 5xx, at most three attempts with a growing delay (`_get` in
+  `fetchers/coastwatch.py` is the pattern).
+- **Backfills stop on repeated failures**: a loop over dates or chunks stops, not skips, after
+  three consecutive failed requests, and reports the first date not read. It does not add
+  retries on top of the fetcher's own. A rerun resumes from that date.
+- **One request at a time** to a given host, with the `forcingkit` User-Agent, and no larger
+  than the box and time window need.
+- **Prefer the source of record**: read from the data's own archive (PO.DAAC for MUR, for
+  example) over a mirror when both are open.
+- **Write to the operator** before a backfill much larger than daily use, and after any
+  incident that may have loaded their server.
+
 ## Where To Read Next
 
 - `.agents/forcingkit.md`: architecture pipeline, fetcher tier, testing strategy
