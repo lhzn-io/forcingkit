@@ -948,6 +948,8 @@ def read_waves(
     hours: int,
     variables: tuple[str, ...] = ("hs", "wdir", "tpeak"),
     dap_url: str | None = None,
+    depth: bool = False,
+    depth_url: str | None = None,
 ) -> xr.Dataset:
     """The NECOFS wave forecast on the mesh's own nodes (no regridding), for the triangles whose three nodes lie in
     `bbox` = [min_lon, min_lat, max_lon, max_lat], hourly from `start_time` for `hours` (the hours the file holds).
@@ -957,6 +959,10 @@ def read_waves(
     `node_id` (the file's zero-based node index). Wave models of this kind hold each value over the node's median dual
     cell, so a faithful map draws those cells, built from `triangles`. Reads the rolling wave forecast unless `dap_url`
     names another file.
+
+    With `depth`, also `h` (node): the still-water depth (m, positive down) at the same nodes. The wave file carries
+    no depth; it is read from the GOM7 ocean forecast (`depth_url`, default the rolling one), which holds the same
+    207,081 nodes in the same order. The depth is static, so any ocean file on the mesh serves.
     """
     url = dap_url or NECOFS_WAVE_URL
     with warnings.catch_warnings():
@@ -964,6 +970,13 @@ def read_waves(
         ds = _open_dap(url)
     out = _subset_waves(ds, bbox, start_time, hours, variables)
     out.attrs["url"] = url
+    if depth:
+        durl = depth_url or NECOFS_GOM7_URL
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ocean = _open_dap(durl)
+        out = _with_node_depth(out, ocean)
+        out.attrs["depth_url"] = durl
     logger.info(
         f"NECOFS waves: {out.sizes['node']} nodes, {out.sizes['time']} hours from {url}"
     )
@@ -1058,6 +1071,70 @@ def _subset_waves(
             "source": "UMass Dartmouth SMAST",
             "title_in_file": str(ds.attrs.get("title", "")),
             "requested_bbox": list(bbox),
+        },
+    )
+
+
+def _with_node_depth(waves: xr.Dataset, ocean: xr.Dataset) -> xr.Dataset:
+    """`waves` (from `_subset_waves`) with `h` from an opened GOM7 ocean file at its `node_id`s. The two files share
+    the mesh; their node coordinates must agree to 1e-4 degrees."""
+    d = _subset_node_depth(ocean, waves["node_id"].values)
+    off = max(
+        float(np.abs(d["node_lon"].values - waves["node_lon"].values).max()),
+        float(np.abs(d["node_lat"].values - waves["node_lat"].values).max()),
+    )
+    if off > 1e-4:
+        raise ValueError(
+            f"the ocean file's nodes are {off:.2g} deg from the wave file's: not the same mesh"
+        )
+    return waves.assign(h=d["h"])
+
+
+def _subset_node_depth(ds: xr.Dataset, node_ids) -> xr.Dataset:
+    """The still-water depth `h` of an opened GOM7 ocean file at `node_ids` (zero-based; every node when None), read
+    by contiguous node runs, with the nodes' coordinates and ids, in the order asked."""
+    if "h" not in ds.variables:
+        raise ValueError("the file has no h")
+    if ds["h"].dims != ("node",):
+        raise ValueError(f"expected h on (node,), got {ds['h'].dims}")
+    n = int(ds.sizes["node"])
+    ids = (
+        np.arange(n, dtype=np.int64)
+        if node_ids is None
+        else np.asarray(node_ids, dtype=np.int64).ravel()
+    )
+    if ids.size == 0 or ids.min() < 0 or ids.max() >= n:
+        raise ValueError(f"node_ids must lie in 0..{n - 1}")
+    lon = np.asarray(ds["lon"].values, dtype=np.float64)
+    lon = np.where(lon > 180.0, lon - 360.0, lon)
+    lat = np.asarray(ds["lat"].values, dtype=np.float64)
+    uniq = np.unique(ids)
+    h_u = np.empty(uniq.size, dtype=np.float64)
+    col = 0
+    for a, b in _index_runs(uniq):
+        sel = uniq[(uniq >= a) & (uniq <= b)]
+        slab = np.asarray(ds["h"].isel(node=slice(a, b + 1)).values, dtype=np.float64)
+        h_u[col : col + sel.size] = slab[sel - a]
+        col += sel.size
+    h = h_u[np.searchsorted(uniq, ids)]
+    return xr.Dataset(
+        {
+            "h": (
+                ("node",),
+                h.astype(np.float32),
+                {
+                    "units": "m",
+                    "long_name": "still-water depth (bathymetry)",
+                    "standard_name": "sea_floor_depth_below_geoid",
+                },
+            ),
+            "node_lon": (("node",), lon[ids].astype(np.float32)),
+            "node_lat": (("node",), lat[ids].astype(np.float32)),
+            "node_id": (("node",), ids),
+        },
+        attrs={
+            "type": "NECOFS GOM7 still-water depth at the mesh nodes",
+            "source": "UMass Dartmouth SMAST",
         },
     )
 
