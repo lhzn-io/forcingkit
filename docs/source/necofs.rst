@@ -556,6 +556,12 @@ Facts read from the file on 2026-11-25:
 
 Hours are read in hyperslabs of ``WAVE_READ_HOURS`` (24) by contiguous node runs, which bounds memory.
 
+The wave file carries no depth. ``read_waves(..., depth=True)`` adds the still-water depth ``h`` (node) at the same
+nodes, read from the GOM7 ocean forecast (``NECOFS_GOM7_FORECAST.nc``, or ``depth_url``), which holds the same
+207,081 nodes in the same order (coordinates equal by index to within 1e-5 degrees, checked on 2026-12-17; the read
+refuses files whose nodes differ by more than 1e-4 degrees). The depth is static, so any ocean file on the mesh
+serves, and wave models of this kind use it to shoal and break the waves they report.
+
 Wetting and drying
 ~~~~~~~~~~~~~~~~~~
 

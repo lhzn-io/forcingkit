@@ -110,3 +110,55 @@ def test_times_come_from_itime_and_the_float_time_is_only_a_rounded_fallback():
     assert list(exact) == list(pd.date_range("2026-11-21T00:00", periods=48, freq="1h"))
     rough = necofs._wave_times(wave_file(n_times=48, itime=False))
     assert (abs(rough - exact) <= pd.Timedelta(minutes=3)).all()
+
+
+def ocean_file(n=10):
+    """An ocean file's static fields: lon (0..360), lat and h on n nodes."""
+    return xr.Dataset(
+        {
+            "lon": (("node",), np.linspace(287.0, 288.0, n)),
+            "lat": (("node",), np.linspace(41.0, 41.5, n)),
+            "h": (("node",), np.arange(n, dtype=np.float32) * 2.5),
+        }
+    )
+
+
+def test_node_depth_in_the_order_asked():
+    out = necofs._subset_node_depth(ocean_file(), [7, 2, 3, 2])
+    assert out["node_id"].values.tolist() == [7, 2, 3, 2]
+    np.testing.assert_allclose(out["h"].values, [17.5, 5.0, 7.5, 5.0])
+    assert out["h"].attrs["units"] == "m"
+    np.testing.assert_allclose(
+        out["node_lon"].values[0], 287.0 + 7 / 9 - 360.0, atol=1e-4
+    )
+
+
+def test_node_depth_of_every_node_and_bad_ids():
+    out = necofs._subset_node_depth(ocean_file(), None)
+    assert out.sizes["node"] == 10 and out["node_id"].values.tolist() == list(range(10))
+    with pytest.raises(ValueError, match="node_ids must lie"):
+        necofs._subset_node_depth(ocean_file(), [10])
+    with pytest.raises(ValueError, match="has no h"):
+        necofs._subset_node_depth(ocean_file().drop_vars("h"), [1])
+
+
+def test_waves_carry_the_depth_of_their_own_nodes():
+    ocean = ocean_file()
+    ids = np.array([7, 2, 3])
+    waves = xr.Dataset(
+        {
+            "hs": (("time", "node"), np.ones((2, 3), np.float32)),
+            "node_lon": (
+                ("node",),
+                (ocean["lon"].values[ids] - 360.0).astype(np.float32),
+            ),
+            "node_lat": (("node",), ocean["lat"].values[ids].astype(np.float32)),
+            "node_id": (("node",), ids),
+        }
+    )
+    out = necofs._with_node_depth(waves, ocean)
+    np.testing.assert_allclose(out["h"].values, [17.5, 5.0, 7.5])
+    assert out["h"].dims == ("node",) and out["hs"].shape == (2, 3)
+    shifted = waves.assign(node_lat=waves["node_lat"] + 0.01)
+    with pytest.raises(ValueError, match="not the same mesh"):
+        necofs._with_node_depth(shifted, ocean)
