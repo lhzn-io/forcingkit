@@ -67,7 +67,9 @@ What it serves
      - The air above: HRRR wind, vertical velocity and temperature on its lowest native levels
        (14 by default, about 10 m to 2.8 km above open water), over the same window and grid as
        ``/api/v1/atmosphere``, as schema ``hrrr-levels-v1``. For vertical sections and air-parcel
-       tracks in a viewer; not a forcing. See :doc:`fetchers`.
+       tracks in a viewer; not a forcing. ``thermodynamics: true`` adds hourly humidity, cloud
+       water, heights and pressures for a nested atmosphere model, as schema ``hrrr-levels-v2``.
+       See :doc:`fetchers`.
    * - ``POST /api/v1/waves``
      - NWPS surface waves (significant height, peak period, direction of travel, swell height) and
        the office's forcing wind, hourly on the forecast office's own grid, as schema

@@ -34,6 +34,12 @@ Atmospheric forcing (``/api/v1/atmosphere``)
        wind agrees with the surface delivery's 10 m wind), level 6 about 430 m and level 14 about
        2.8 km. Each CONUS message is fetched whole (1 to 2.4 MB), so 14 levels read about 63 MB an
        hour: a 48 h window took 3 minutes and made a 7 MB store (schema ``hrrr-levels-v1``).
+       ``thermodynamics: true`` adds specific humidity, cloud water (a mixing ratio, kg per kg of
+       dry air) and each hour's own level heights and pressures (schema ``hrrr-levels-v2``), for the
+       sides of a nested atmosphere model. It reads about 2.3 times as much. HRRR's heights and
+       pressures are not in discrete hydrostatic balance (about 11 percent off between levels 1 and
+       2, 2 percent or less from level 3 up), so a model that needs balanced columns should
+       integrate pressure from one level.
 
 Surface waves (``/api/v1/waves``)
 ---------------------------------

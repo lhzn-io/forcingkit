@@ -1026,6 +1026,7 @@ class AtmosphereLevelsRequest(BaseModel):
     n_levels: int = 14
     resolution_deg: float = 0.03
     margin_deg: float = 0.25
+    thermodynamics: bool = False
     cache_bust: bool = False
 
 
@@ -1034,7 +1035,11 @@ def generate_atmosphere_levels(request: AtmosphereLevelsRequest) -> Dict[str, An
     """The lower atmosphere above the surface delivery: HRRR wind, vertical velocity and
     temperature on its lowest `n_levels` native levels (14 reach about 2.9 km over water), hourly
     over the same window and grid as /api/v1/atmosphere, streamed to a Zarr store. About 63 MB of
-    HRRR is read per hour at 14 levels."""
+    HRRR is read per hour at 14 levels.
+
+    With `thermodynamics`, every hour also holds specific humidity, cloud water and its own level
+    heights and pressures, as a nested atmosphere model's parent (schema hrrr-levels-v2); about 2.3
+    times as much is read."""
     from forcingkit.dispatcher import dispatch_levels_request, levels_key
     from forcingkit.fetchers.hrrr_levels import MAX_LEVELS
 
@@ -1057,6 +1062,7 @@ def generate_atmosphere_levels(request: AtmosphereLevelsRequest) -> Dict[str, An
         request.n_levels,
         request.resolution_deg,
         request.margin_deg,
+        request.thermodynamics,
     )
     zarr_path = os.path.join(_atmosphere_cache_dir(), f"{zarr_id}.zarr")
     try:
@@ -1069,6 +1075,7 @@ def generate_atmosphere_levels(request: AtmosphereLevelsRequest) -> Dict[str, An
             resolution_deg=request.resolution_deg,
             margin_deg=request.margin_deg,
             cache_bust=request.cache_bust,
+            thermodynamics=request.thermodynamics,
         )
     except Exception as e:
         logger.error(f"Atmosphere levels generation failed: {e}")
