@@ -1,4 +1,4 @@
-"""HRRR lower atmosphere on native levels (schema hrrr-levels-v1): omega to w, the records'
+"""HRRR lower atmosphere on native levels (schemas hrrr-levels-v1 and v2): omega to w, the records'
 window, static level geometry, earth-relative winds per level, fail-loud fetching and the cache
 key. No network."""
 
@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 import xarray as xr
 
-from forcingkit.dispatcher import levels_key
+from forcingkit.dispatcher import dispatch_levels_request, levels_key
 from forcingkit.fetchers import hrrr_atmosphere as ha
 from forcingkit.fetchers import hrrr_levels as hl
 
@@ -35,9 +35,18 @@ def test_patterns_and_key():
     assert a != levels_key(BBOX, "2026-04-02T00:00:00Z", 24, 14, 0.03, 0.25)
 
 
-def _fake_hour(t, n_levels, names, surface, *, grid_relative=0, hour_offset=0.0):
+def _fake_hour(
+    t,
+    n_levels,
+    names,
+    surface,
+    *,
+    grid_relative=0,
+    hour_offset=0.0,
+    pressure_offset=0.0,
+):
     """Every (name, level) on a small curvilinear grid: a constant set by the name and level,
-    plus hour_offset for the hourly fields."""
+    plus hour_offset for the hourly fields and pressure_offset for the pressure."""
     j, i = np.meshgrid(np.arange(60), np.arange(60), indexing="ij")
     lon = 285.0 + 0.05 * i
     lat = 39.0 + 0.05 * j
@@ -48,6 +57,8 @@ def _fake_hour(t, n_levels, names, surface, *, grid_relative=0, hour_offset=0.0)
         "VVEL": 1.0,
         "HGT": 0.0,
         "PRES": 1e5,
+        "SPFH": 0.005,
+        "CLMR": 1e-5,
     }
     out = {}
     keys = [(n, k) for n in names for k in range(1, n_levels + 1)]
@@ -57,7 +68,9 @@ def _fake_hour(t, n_levels, names, surface, *, grid_relative=0, hour_offset=0.0)
         if name == "HGT":
             value = 2.0 if k == 0 else 40.0 * k
         elif name == "PRES":
-            value = 1e5 - 500.0 * k
+            value = 1e5 - 500.0 * k + pressure_offset
+        elif name in ("SPFH", "CLMR"):
+            value = base[name] * k
         else:
             value = base[name] + (0.0 if name == "VVEL" else hour_offset) + 0.1 * k
         out[(name, k)] = xr.DataArray(
@@ -147,3 +160,68 @@ def test_level_count_is_checked():
         list(hl.iter_levels("2026-04-02T00:00:00Z", 1, BBOX, n_levels=0))
     with pytest.raises(ValueError):
         list(hl.iter_levels("2026-04-02T00:00:00Z", 1, BBOX, n_levels=51))
+
+
+def test_thermodynamics_every_hour(monkeypatch):
+    calls = []
+
+    def fake(t, workdir, n_levels, names, surface=False, max_workers=8):
+        calls.append((tuple(names), surface))
+        return _fake_hour(
+            t,
+            n_levels,
+            names,
+            surface,
+            hour_offset=t.hour * 0.01,
+            pressure_offset=t.hour,
+        )
+
+    monkeypatch.setattr(hl, "fetch_hour", fake)
+    items = list(
+        hl.iter_levels("2026-04-02T00:00:00Z", 2, BBOX, n_levels=3, thermodynamics=True)
+    )
+    static = items[0][1]
+    assert static.attrs["schema"] == "hrrr-levels-v2"
+    assert set(static.data_vars) == {"zs"}
+    assert all(set(names) == set(hl.HOURLY_THERMO) for names, _ in calls)
+    assert [surface for _, surface in calls] == [True] + [False] * 4
+    for _, t, f in items[1:]:
+        assert set(f) == set(hl.THERMO_RECORD_DIMS) == set(hl.THERMO_UNITS)
+        # Pressure is the hour's own, not the first hour's.
+        p = 99000.0 + t.hour
+        np.testing.assert_allclose(f["p"][1], p)
+        np.testing.assert_allclose(f["z"][1], 80.0)
+        np.testing.assert_allclose(f["q"][1], 0.010)
+        np.testing.assert_allclose(f["qc"][1], 2e-5)
+        # w from the density of moist air at the hour's pressure.
+        tv = (280.2 + t.hour * 0.01) * (1 + 0.608 * 0.010)
+        np.testing.assert_allclose(f["w"][1], hl.omega_to_w(1.2, tv, p))
+
+
+def test_thermodynamics_store_and_key(monkeypatch, tmp_path):
+    args = (BBOX, "2026-04-02T00:00:00Z", 1, 2, 0.03, 0.25)
+    # The default's id is unchanged, so stores already cached are still found.
+    assert levels_key(*args) == levels_key(*args, thermodynamics=False)
+    assert levels_key(*args) == "lev_a86d6f9d1f2e"
+    assert levels_key(*args) != levels_key(*args, thermodynamics=True)
+
+    monkeypatch.setattr(
+        hl,
+        "fetch_hour",
+        lambda t, w, n, names, surface=False: _fake_hour(t, n, names, surface),
+    )
+    path = dispatch_levels_request(
+        BBOX,
+        "2026-04-02T00:00:00Z",
+        1,
+        str(tmp_path / "lev.zarr"),
+        n_levels=2,
+        thermodynamics=True,
+    )
+    with xr.open_zarr(path) as ds:
+        assert ds.attrs["schema"] == "hrrr-levels-v2" and ds.attrs["complete"]
+        for name, (units, standard_name) in hl.THERMO_UNITS.items():
+            assert ds[name].dims == ("time", "level", "lat", "lon")
+            assert ds[name].attrs["units"] == units
+            assert ds[name].attrs["standard_name"] == standard_name
+        assert ds["zs"].dims == ("lat", "lon")

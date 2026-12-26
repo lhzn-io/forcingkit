@@ -126,6 +126,8 @@ _LABELS = {
     "hs": "Significant wave height",
     "zs": "Ground height",
     "p": "Pressure",
+    "q": "Specific humidity",
+    "qc": "Cloud water",
     "t": "Air temperature",
     "discharge": "River discharge",
 }
@@ -451,7 +453,7 @@ class StoreView:
             if (
                 "z" in ds.data_vars and self.vdim in ds["z"].dims
             ):  # atmosphere level heights
-                return self._cells(ds["z"].isel({self.vdim: k}))
+                return self._cells(self._isel(ds["z"], t, layer))
             zc = float(ds[self.vdim].values[k])
             positive = str(ds[self.vdim].attrs.get("positive", "")).lower()
             if self.vdim == "depth" and positive != "up" and zc >= 0:

@@ -314,6 +314,33 @@ def test_curvilinear_sigma_store_with_depths_gets_true_heights(tmp_path):
     assert np.all(view.bed() == -100.0)
 
 
+@pytest.mark.parametrize("hourly", [False, True])
+def test_atmosphere_level_heights_fixed_or_hourly(tmp_path, hourly):
+    """hrrr-levels-v1 holds one set of level heights, v2 one per hour."""
+    shape = (4, 2, 3, 4)
+    z = np.broadcast_to(np.array([10.0, 60.0])[None, :, None, None], shape)
+    z = (z + 5.0 * np.arange(4)[:, None, None, None]).astype(np.float32)
+    dims = ("time", "level", "lat", "lon")
+    ds = xr.Dataset(
+        {
+            "t": (dims, np.full(shape, 280.0, np.float32), {"units": "K"}),
+            "z": (dims, z) if hourly else (dims[1:], z[0]),
+        },
+        coords={
+            "time": TIMES,
+            "level": [1, 2],
+            "lat": 41.0 + 0.03 * np.arange(3),
+            "lon": -73.0 + 0.03 * np.arange(4),
+        },
+    )
+    view = open_view("lev_000000000001", _write(ds, tmp_path, "lev_000000000001"))
+    assert "z" not in view.fields
+    for t in range(4):
+        rise = 5.0 * t if hourly else 0.0
+        np.testing.assert_allclose(view.heights(t, 0), 10.0 + rise)
+        np.testing.assert_allclose(view.heights(t, 1), 60.0 + rise)
+
+
 def test_tracers_spread_levels_down_each_column_without_repeats(tmp_path):
     view = open_view("obc_000000000002", zgrid_store(tmp_path))
     d = view.tracers("speed", t=1, levels=6)
